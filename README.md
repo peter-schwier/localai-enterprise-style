@@ -12,8 +12,6 @@ I'm running a Framework Desktop with the AMD RYZEN AI MAX+ 395 w/ Radeon 8060S. 
 
 The offical version of this document is at https://github.com/peter-schwier/localai-enterprise-style and is a [mdsh](https://github.com/bashup/mdsh) style literate programming script. The below code blocks provide the infrastructure so it can execute Kubernetes scripts correctly.
 
-> TODO
-
 # Infrastructure Software Stack
 
 ## OS: Bazzite
@@ -28,7 +26,7 @@ which kind >/dev/null 2>&1 || exec distrobox ephemeral --image ghcr.io/ublue-os/
 
 ## Kubernetes: Kind
 
-I use Kind ([https://kind.sigs.k8s.io/](https://kind.sigs.k8s.io/)) to run a "developer" version of Kubernetes on the docker of the machine.  I tried using a Talos Kubernetes Cluster ([https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/local-platforms/docker](https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/local-platforms/docker)), but abandoned that because rebooting corrupted the empty installation. The Kind Kubernetes Cluster did survive a reboot.
+I use [Kind](https://kind.sigs.k8s.io/) to run a "developer" version of Kubernetes on the docker of the machine.  I tried using a Talos Kubernetes Cluster(https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/local-platforms/docker), but abandoned that because rebooting corrupted the empty installation. The Kind Kubernetes Cluster did survive a reboot.
 
 ```bash @mdsh
 mdsh-lang-kind() {
@@ -61,7 +59,7 @@ mdsh-lang-kube() { kubectl apply -f - || exit 103; }
 
 ### Translating Docker Compose to Kubernetes
 
-TODO: Use [https://github.com/kubernetes/kompose](https://github.com/kubernetes/kompose) to convert docker compose files to kubernetes configs.
+> TODO: Use [https://github.com/kubernetes/kompose](https://github.com/kubernetes/kompose) to convert docker compose files to kubernetes configs.
 
 ## Declarative Helm Charts: Flux CD
 
@@ -121,11 +119,12 @@ spec:
     crds:
       enabled: true
 ```
+
 ```shell
 printf '%s\n' 'Waiting for cert-manager to finish installing.'
-kubectl wait --for=condition=Ready --timeout=120s -n cert-manager helmrelease/cert-manager || exit 105
+kubectl wait --for=condition=Ready --timeout=120s -n cert-manager helmrelease/cert-manager || exit 106
 printf '%s\n' 'Waiting for cert-manager to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n cert-manager deployment/cert-manager || exit 105
+kubectl wait --for=condition=available --timeout=120s -n cert-manager deployment/cert-manager || exit 107
 ```
 
 ### Node Feature Discovery
@@ -166,12 +165,14 @@ spec:
         ref:
             tag: "0.20.1"
 ```
+
 ```shell
 printf '%s\n' 'Waiting for node-feature-discovery to finish installing.'
-kubectl wait --for=condition=Ready --timeout=120s -n node-feature-discovery helmrelease/node-feature-discovery || exit 105
+kubectl wait --for=condition=Ready --timeout=120s -n node-feature-discovery helmrelease/node-feature-discovery || exit 108
 printf '%s\n' 'Waiting for node-feature-discovery to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n node-feature-discovery deployment/node-feature-discovery-master || exit 105
+kubectl wait --for=condition=available --timeout=120s -n node-feature-discovery deployment/node-feature-discovery-master || exit 109
 ```
+
 ```yaml @kube
 apiVersion: nfd.k8s-sigs.io/v1alpha1
 kind: NodeFeatureRule
@@ -245,30 +246,29 @@ spec:
         name: rocm
   values:
     node-feature-discovery:
-      enabled: false
+      enabled: false # This prevents a duplicate node-feature-discovery because I installed it manually above.
     deviceConfig:
       spec:
         devicePlugin:
           enableDevicePlugin: false
         draDriver:
           enable: true
-          image: 'ghcr.io/tamara1031/k8s-gpu-dra-driver:v0.2.0'
+          image: 'ghcr.io/tamara1031/k8s-gpu-dra-driver:v0.2.0' # This is the custom image that fixes a logic error. See https://blog.otama-playground.com/en/posts/20260523/202605232000
 ```
+
 ```shell
 printf '%s\n' 'Waiting for kube-amd-gpu to finish installing.'
-kubectl wait --for=condition=Ready --timeout=120s -n kube-amd-gpu helmrelease/kube-amd-gpu || exit 105
+kubectl wait --for=condition=Ready --timeout=120s -n kube-amd-gpu helmrelease/kube-amd-gpu || exit 110
 printf '%s\n' 'Waiting for kube-amd-gpu to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n kube-amd-gpu deployment/amd-gpu-operator-gpu-operator-charts-controller-manager || exit 105
+kubectl wait --for=condition=available --timeout=120s -n kube-amd-gpu deployment/amd-gpu-operator-gpu-operator-charts-controller-manager || exit 111
 if kubectl get nodes -L feature.node.kubernetes.io/amd-gpu | grep true; then
 	printf '%s\n' 'INFO: Found node with AMD GPU.'
 else
 	printf '%s\n' 'ERROR: Missing node with AMD GPU.'
-	exec bash || exit 102
+	exec bash || exit 112
 fi
 ```
 
-
-TODO: Pull my commands from init.sh into this file.
 
 # Network/Security/Logging Stack
 
