@@ -48,7 +48,7 @@ nodes:
   - containerPort: 80
     hostPort: 80
     listenAddress: "0.0.0.0"
-    protocol: tcp
+    protocol: TCP
 ```
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
@@ -274,11 +274,200 @@ fi
 
 ## Kubernetes Routing: Envoy Gateway
 
-TODO: [https://gateway.envoyproxy.io/docs/tasks/quickstart/](https://gateway.envoyproxy.io/docs/tasks/quickstart/)
+I use Envoy Gateway instead of something like Caddy for manual routing. Additionally, Envoy Gateway includes OIDC integration to authenticate/forward authentication to Pocket ID.
+
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: envoy-gateway-system
+  labels:
+    name: envoy-gateway-system
+  annotations:
+    source: https://instinct.docs.amd.com/projects/gpu-operator/en/latest/installation/kubernetes-helm.html
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: envoy-gateway-system
+  namespace: envoy-gateway-system
+  annotations:
+    source: https://instinct.docs.amd.com/projects/gpu-operator/en/latest/installation/kubernetes-helm.html
+spec:
+  interval: 4h5m0s
+  targetNamespace: envoy-gateway-system
+  releaseName: envoy-gateway-system
+  chart:
+    kind: OCIRepository
+    spec:
+        interval: 4h5m0s
+        url: oci://docker.io/envoyproxy/gateway-helm
+        layerSelector:
+            mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+            operation: copy
+        ref:
+            tag: "v1.10.0"
+```
+
+```shell
+printf '%s\n' 'Waiting for envoy-gateway-system to finish installing.'
+kubectl wait --for=condition=Ready --timeout=120s -n envoy-gateway-system helmrelease/envoy-gateway-system || exit 113
+printf '%s\n' 'Waiting for envoy-gateway-system to finish starting.'
+kubectl wait --for=condition=available --timeout=120s -n envoy-gateway-system deployment/envoy-gateway || exit 114
+```
+
+```yaml @kube
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg
+  #namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        strategy:
+          type: Recreate
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: envoy
+                      ports:
+                        - name: http-hostport
+                          containerPort: 80
+                          hostPort: 80
+                          protocol: TCP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backend
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  labels:
+    app: backend
+    service: backend
+spec:
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+  selector:
+    app: backend
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: backend
+        version: v1
+    spec:
+      serviceAccountName: backend
+      containers:
+        - image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.1.0
+          imagePullPolicy: IfNotPresent
+          name: backend
+          ports:
+            - name: http
+              containerPort: 80
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend
+spec:
+  parentRefs:
+    - name: eg
+  hostnames:
+    - "www.example.com"
+  rules:
+    - backendRefs:
+        - group: ""
+          kind: Service
+          name: backend
+          port: 80
+          weight: 1
+      matches:
+        - path:
+            type: PathPrefix
+            value: /
+```
+
+```shell
+printf '%s\n' 'Waiting for backend to finish starting.'
+kubectl wait --for=condition=available --timeout=120s  deployment/backend || exit 115
+
+# for i in {1..15}; do
+# 	if kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg -o jsonpath='{.items[0].metadata.name}'; then
+# 		sleep $i
+# 		break;
+# 	else
+# 		sleep $i
+# 	fi
+# done
+# export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg -o jsonpath='{.items[0].metadata.name}')
+# kubectl -n envoy-gateway-system port-forward service/${ENVOY_SERVICE} 80:80 &
+
+# for i in {1..15}; do
+# 	if curl --verbose --header "Host: www.example.com" http://localhost:80/get ; then
+# 		sleep $i
+# 		break;
+# 	else
+# 		sleep $i
+# 	fi
+# done
+```
+
 
 TODO: https://articles.maximemoreillon.com/articles/envoy-hostport/
 
-Also includes OIDC integration to authenticate/forward authentication to Pocket ID.
+
 
 ```
 kubectl get pods --namespace envoy-gateway-system 2>&1 | grep Running || \
