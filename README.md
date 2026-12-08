@@ -318,8 +318,11 @@ data:
       local_certs # Don't bother using public ACME CA yet. Comment this out when ready to put on the public internet.
       skip_install_trust # Running in a k8s pod, can't install certs on the host system.
     }
-    http:// https:// https://localhost https://id.schwier.us {
+    localhost {
       respond "Hello from Caddy on Kubernetes!"
+    }
+    id.schwier.us {
+      reverse_proxy pocketid.pocketid.svc.cluster.local:10080
     }
 ---
 apiVersion: v1
@@ -393,7 +396,7 @@ spec:
 
 ## Kubernetes Networking: Block by Default
 
-Block all network access between kubernetes pods by default.
+> TODO: Block all network access between kubernetes pods by default.
 
 ## Prometheus & Grafana
 
@@ -406,6 +409,105 @@ TODO
 Pocket ID is the smallest and simplest SSO I have ever seen. 
 
 TODO: [https://pocket-id.org/](https://pocket-id.org/)
+
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pocketid
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: pocketid
+  name: pocketid-config
+data:
+  APP_URL: https://id.schwier.us
+  ENCRYPTION_KEY: 66d3d071913d6ff5176488eb2245141193f1398a1675bd51c36444b133edee09
+  MAXMIND_LICENSE_KEY: ""
+  PGID: "1000"
+  PUID: "1000"
+  TRUST_PROXY: "false"
+  PORT: "10080"
+  configfile: |
+    
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: pocketid
+  name: pocketid-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: pocketid
+  name: pocketid
+  labels:
+    app: pocketid
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pocketid
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      namespace: pocketid
+      labels:
+        app: pocketid
+    spec:
+      containers:
+        - name: pocketid
+          image: pocketid/pocket-id:v2
+          ports:
+            - name: "http"
+              containerPort: 10080
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /app/data
+              name: pocketid-data
+          envFrom:
+            - configMapRef:
+                name: pocketid-config
+          livenessProbe:
+            exec:
+              command:
+                - /app/pocket-id
+                - healthcheck
+            failureThreshold: 2
+            initialDelaySeconds: 10
+            periodSeconds: 90
+            timeoutSeconds: 5
+      restartPolicy: Always
+      volumes:
+        - name: pocketid-data
+          persistentVolumeClaim:
+            claimName: pocketid-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: pocketid
+  name: pocketid
+spec:
+  ports:
+    - name: "http"
+      port: 10080
+      targetPort: http
+  selector:
+    app: pocketid
+
+```
 
 ## Public Internet: Pangolin
 
