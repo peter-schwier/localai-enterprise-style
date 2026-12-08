@@ -21,7 +21,11 @@ I used the Bazzite Gaming operating system as the basis, because that would also
 However, Bazzite is an atomic operating system. And the *correct* way to work with other software is by using distrobox. This will create a distrobox with the correct software, so just run the file a second time once you are are inside the distrobox to continue.
 
 ```shell
-which kind >/dev/null 2>&1 || exec distrobox ephemeral --image ghcr.io/ublue-os/fedora-toolbox:latest --additional-packages 'git docker kubectl kind helm' || exit 101
+which kind >/dev/null 2>&1 \
+|| exec distrobox ephemeral \
+  --image ghcr.io/ublue-os/fedora-toolbox:latest \
+  --additional-packages 'docker jq kind kubectl' \
+|| exit 101
 ```
 
 ## Kubernetes: Kind
@@ -30,12 +34,9 @@ I use [Kind](https://kind.sigs.k8s.io/) to run a "developer" version of Kubernet
 
 ```bash @mdsh
 mdsh-lang-kind() {
-    if [[ "$(kind get clusters 2>&1)" == "kind" ]]; then
-	printf '%s\n' 'INFO: Found Kind cluster.'
-else
-	printf '%s\n' 'WARN: Failed to find cluster. Creating a cluster using the YAML config on standard input.'
-	kind create cluster --config - || exit 102
-fi
+    [[ "$(kind get clusters 2>&1)" == "kind" ]] \
+    || kind create cluster --config - \
+    || exit 102
 }
 ```
 
@@ -49,12 +50,55 @@ nodes:
     hostPort: 80
     listenAddress: "0.0.0.0"
     protocol: tcp
+  - containerPort: 443
+    hostPort: 443
+    listenAddress: "0.0.0.0"
+    protocol: tcp
 ```
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
 
 ```bash @mdsh
-mdsh-lang-kube() { kubectl apply -f - || exit 103; }
+
+mdsh-lang-kube() {
+  # Apply kubernetes YAML config objects to kubernetes and wait for them to settle.
+  #
+  # Input: YAML document stream
+  # Output: Console messages.
+  #
+  # Use the embedded `wait-on-kube` bash function to wait for the immediate and recursive
+  # objects to settle before letting the script continue down the markdown file.
+  
+  wait-on-kube() {
+    # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
+    # 
+    # Input: JSON output from `kubectl -o=json ...`.
+    # Output: Console messages.
+    # 
+    # This function will iterate over the objects in the JSON output, and wait for the settled
+    # state for each of the objects. If the object is one that deploys other objects, like 
+    # HelmRelease, then also introspect for those related objects and wait for those as well.
+    # 
+    # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
+
+    jq --raw-output '.items? | .[]? |
+      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name)"
+    ' | while read -r TYPE NAMESPACE NAME; do
+      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+      if [ "$TYPE" = "HelmRelease" ]; then 
+        printf 'Waiting for %s in %s to be Ready.\n' ${TYPE}/${NAME} $NAMESPACE
+        kubectl wait --for=condition=Ready --timeout=120s -n $NAMESPACE ${TYPE}/${NAME}
+        printf '%s in %s is Ready. Now check for the deployments and wait for those.\n' ${TYPE}/${NAME} $NAMESPACE
+        kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json | wait-on-kube
+      elif [ "$TYPE" = "Deployment" ]; then 
+        printf 'Waiting for %s in %s to be available.\n' ${TYPE}/${NAME} $NAMESPACE
+        kubectl wait --for=condition=available --timeout=120s -n $NAMESPACE ${TYPE}/${NAME}
+      fi
+    done
+  }
+
+  { kubectl apply -f - -o=json || exit 103; } | wait-on-kube
+}
 ```
 
 ### Translating Docker Compose to Kubernetes
@@ -120,13 +164,6 @@ spec:
       enabled: true
 ```
 
-```shell
-printf '%s\n' 'Waiting for cert-manager to finish installing.'
-kubectl wait --for=condition=Ready --timeout=120s -n cert-manager helmrelease/cert-manager || exit 106
-printf '%s\n' 'Waiting for cert-manager to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n cert-manager deployment/cert-manager || exit 107
-```
-
 ### Node Feature Discovery
 
 Technically, the AMD-GPU-Operator will install the Node Feature Discovery (or a varient of it) for finding the GPU. However, the GPU I am using doesn't get discovered correctly, so I am installing this first. Then adding my node feature rule, then installing AMD-GPU-Operator so the helm install works correctly.
@@ -164,13 +201,6 @@ spec:
             operation: copy
         ref:
             tag: "0.20.1"
-```
-
-```shell
-printf '%s\n' 'Waiting for node-feature-discovery to finish installing.'
-kubectl wait --for=condition=Ready --timeout=120s -n node-feature-discovery helmrelease/node-feature-discovery || exit 108
-printf '%s\n' 'Waiting for node-feature-discovery to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n node-feature-discovery deployment/node-feature-discovery-master || exit 109
 ```
 
 ```yaml @kube
@@ -257,10 +287,6 @@ spec:
 ```
 
 ```shell
-printf '%s\n' 'Waiting for kube-amd-gpu to finish installing.'
-kubectl wait --for=condition=Ready --timeout=120s -n kube-amd-gpu helmrelease/kube-amd-gpu || exit 110
-printf '%s\n' 'Waiting for kube-amd-gpu to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n kube-amd-gpu deployment/amd-gpu-operator-gpu-operator-charts-controller-manager || exit 111
 if kubectl get nodes -L feature.node.kubernetes.io/amd-gpu | grep true; then
 	printf '%s\n' 'INFO: Found node with AMD GPU.'
 else
@@ -272,136 +298,98 @@ fi
 
 # Network/Security/Logging Stack
 
-## Kubernetes Routing: Envoy Gateway
+## Kubernetes Routing: Caddy
 
-TODO: [https://gateway.envoyproxy.io/docs/tasks/quickstart/](https://gateway.envoyproxy.io/docs/tasks/quickstart/)
+I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
 
-TODO: https://articles.maximemoreillon.com/articles/envoy-hostport/
-
-Also includes OIDC integration to authenticate/forward authentication to Pocket ID.
-
-```
-kubectl get pods --namespace envoy-gateway-system 2>&1 | grep Running || \
-helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 -n envoy-gateway-system --create-namespace
-kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available || bash || exit 103
-kubectl apply -n default -f - <<EOF
-apiVersion: gateway.networking.k8s.io/v1
-kind: GatewayClass
+```yaml @kube
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: eg
-spec:
-  controllerName: gateway.envoyproxy.io/gatewayclass-controller
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
-metadata:
-  name: eg
-spec:
-  gatewayClassName: eg
-  listeners:
-    - name: http
-      protocol: HTTP
-      port: 80
+  name: caddy-config
+data:
+  Caddyfile: |
+    {
+      http_port  10080 # Internal port used by the pod for kubernetes pod networking
+      https_port 10443 # Internal port used by the pod for kubernetes pod networking
+      admin off # All configuration happens via the Caddyfile and restarting the server
+      persist_config off # Don't try to write the Caddyfile because the volume mount is read-only
+      email peter@schwier.us
+      local_certs # Don't bother using public ACME CA yet. Comment this out when ready to put on the public internet.
+      skip_install_trust # Running in a k8s pod, can't install certs on the host system.
+    }
+    http:// https:// https://localhost https://id.schwier.us {
+      respond "Hello from Caddy on Kubernetes!"
+    }
 ---
 apiVersion: v1
-kind: ServiceAccount
+kind: PersistentVolumeClaim
 metadata:
-  name: backend
+  name: caddy-home
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 50Gi
 ---
 apiVersion: v1
-kind: Service
+kind: PersistentVolumeClaim
 metadata:
-  name: backend
-  labels:
-    app: backend
-    service: backend
+  name: caddy-data
 spec:
-  ports:
-    - name: http
-      port: 3000
-      targetPort: 3000
-  selector:
-    app: backend
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 50Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: backend
+  name: caddy
+  labels:
+    app: caddy
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: backend
-      version: v1
+      app: caddy
   template:
     metadata:
       labels:
-        app: backend
-        version: v1
+        app: caddy
     spec:
-      serviceAccountName: backend
       containers:
-        - image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.1.0
-          imagePullPolicy: IfNotPresent
-          name: backend
+        - name: caddy
+          image: caddy:2
           ports:
-            - containerPort: 3000
-          env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: backend
-spec:
-  parentRefs:
-    - name: eg
-  hostnames:
-    - "www.example.com"
-  rules:
-    - backendRefs:
-        - group: ""
-          kind: Service
-          name: backend
-          port: 3000
-          weight: 1
-      matches:
-        - path:
-            type: PathPrefix
-            value: /
-EOF
-for i in {1..15}; do
-	if kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg -o jsonpath='{.items[0].metadata.name}'; then
-		sleep $i
-		break;
-	else
-		sleep $i
-	fi
-done
-export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg -o jsonpath='{.items[0].metadata.name}')
-kubectl -n envoy-gateway-system port-forward service/${ENVOY_SERVICE} 8888:80 &
-for i in {1..15}; do
-	if curl --verbose --header "Host: www.example.com" http://localhost:8888/get ; then
-		sleep $i
-		break;
-	else
-		sleep $i
-	fi
-done
+            - name: http
+              containerPort: 10080
+              hostPort: 80 # binds to the kind node hostPort 80
+              protocol: TCP
+            - name: https
+              containerPort: 10443
+              hostPort: 443 # binds to the kind node hostPort 443
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/caddy
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: home
+              mountPath: /config
+      volumes:
+        - name: config
+          configMap:
+            name: caddy-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: caddy-data
+        - name: home
+          persistentVolumeClaim:
+            claimName: caddy-home
 ```
 
-## Kubernetes Load Balancer: N/A Use Port Forwarding in Serviced
-
-```javascript
-kubectl -n envoy-gateway-system port-forward service/$(kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg -o jsonpath='{.items[0].metadata.name}') 443:443 # HTTPS
-```
 
 ## Kubernetes Networking: Block by Default
 
