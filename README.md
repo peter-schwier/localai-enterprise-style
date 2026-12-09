@@ -46,14 +46,17 @@ apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
   extraPortMappings:
-  - containerPort: 80
-    hostPort: 80
-    listenAddress: "0.0.0.0"
-    protocol: tcp
-  - containerPort: 443
-    hostPort: 443
-    listenAddress: "0.0.0.0"
-    protocol: tcp
+    - containerPort: 80
+      hostPort: 80
+      listenAddress: "0.0.0.0"
+      protocol: tcp
+    - containerPort: 443
+      hostPort: 443
+      listenAddress: "0.0.0.0"
+      protocol: tcp
+  extraMounts:
+    - hostPath: /home/pschwier/Documents/Kubernetes
+      containerPath: /data
 ```
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
@@ -82,17 +85,21 @@ mdsh-lang-kube() {
     # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
 
     jq --raw-output '.items? | .[]? |
-      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name)"
-    ' | while read -r TYPE NAMESPACE NAME; do
+      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name) \(.spec.local.path // "")"
+    ' | while read -r TYPE NAMESPACE NAME DATA; do
       if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
       if [ "$TYPE" = "HelmRelease" ]; then 
-        printf 'Waiting for %s in %s to be Ready.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl wait --for=condition=Ready --timeout=120s -n $NAMESPACE ${TYPE}/${NAME}
+        printf '%s in %s. Waiting for Ready.\n' ${TYPE}/${NAME} $NAMESPACE
+        kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME}
         printf '%s in %s is Ready. Now check for the deployments and wait for those.\n' ${TYPE}/${NAME} $NAMESPACE
         kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json | wait-on-kube
       elif [ "$TYPE" = "Deployment" ]; then 
-        printf 'Waiting for %s in %s to be available.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl wait --for=condition=available --timeout=120s -n $NAMESPACE ${TYPE}/${NAME}
+        printf '%s in %s. Waiting for available.\n' ${TYPE}/${NAME} $NAMESPACE
+        kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME}
+      elif [ "$TYPE" = "PersistentVolume" ]; then
+        printf '%s in %s. Ensure %s exists.\n' ${TYPE}/${NAME} $NAMESPACE $DATA
+        docker exec kind-control-plane mkdir -p $DATA || exit 100
+        docker exec kind-control-plane chown 1000:1000 $DATA || exit 100
       fi
     done
   }
@@ -298,6 +305,15 @@ fi
 
 # Network/Security/Logging Stack
 
+## Public Internet: Pangolin
+
+I use Pangolin for proxying public internet requests into my home network.
+
+TODO: [https://app.pangolin.net/](https://app.pangolin.net/)
+
+TODO: Buy the $6/month team Pangolin so I can setup wildcard routing into my homelab.
+
+
 ## Kubernetes Routing: Caddy
 
 I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
@@ -306,7 +322,7 @@ I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but 
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: caddy-config
+  name: caddy-etc
 data:
   Caddyfile: |
     {
@@ -322,18 +338,29 @@ data:
       respond "Hello from Caddy on Kubernetes!"
     }
     id.schwier.us {
-      reverse_proxy pocketid.pocketid.svc.cluster.local:10080
+      reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
     }
 ---
 apiVersion: v1
-kind: PersistentVolumeClaim
+kind: PersistentVolume
 metadata:
-  name: caddy-home
+  name: caddy-data
 spec:
+  capacity:
+    storage: 50Gi
   accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 50Gi
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/caddy-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -341,6 +368,41 @@ metadata:
   name: caddy-data
 spec:
   accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: caddy-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: caddy-config
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/caddy-config
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caddy-config
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: caddy-config
   resources:
     requests:
       storage: 50Gi
@@ -374,35 +436,28 @@ spec:
               hostPort: 443 # binds to the kind node hostPort 443
               protocol: TCP
           volumeMounts:
-            - name: config
+            - name: caddy-etc
               mountPath: /etc/caddy
               readOnly: true
-            - name: data
+            - name: caddy-data
               mountPath: /data
-            - name: home
+            - name: caddy-config
               mountPath: /config
       volumes:
-        - name: config
+        - name: caddy-etc
           configMap:
-            name: caddy-config
-        - name: data
+            name: caddy-etc
+        - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
-        - name: home
+        - name: caddy-config
           persistentVolumeClaim:
-            claimName: caddy-home
+            claimName: caddy-config
 ```
-
 
 ## Kubernetes Networking: Block by Default
 
 > TODO: Block all network access between kubernetes pods by default.
-
-## Prometheus & Grafana
-
-TODO
-
-[https://github.com/grafana/docker-otel-lgtm](https://github.com/grafana/docker-otel-lgtm)
 
 ## OIDC: Pocket ID
 
@@ -425,6 +480,7 @@ metadata:
   name: pocketid-config
 data:
   APP_URL: https://id.schwier.us
+  INTERNAL_APP_URL: http://pocketid.pocketid.svc.cluster.local
   ENCRYPTION_KEY: 66d3d071913d6ff5176488eb2245141193f1398a1675bd51c36444b133edee09
   MAXMIND_LICENSE_KEY: ""
   PGID: "1000"
@@ -434,6 +490,29 @@ data:
   configfile: |
     
 ---
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: pocketid
+  name: pocketid-data
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/pocketid-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -441,6 +520,8 @@ metadata:
   name: pocketid-data
 spec:
   accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: pocketid-data
   resources:
     requests:
       storage: 50Gi
@@ -467,7 +548,7 @@ spec:
     spec:
       containers:
         - name: pocketid
-          image: pocketid/pocket-id:v2
+          image: pocketid/pocket-id:v2.18.0 # https://github.com/pocket-id/pocket-id/issues/1918
           ports:
             - name: "http"
               containerPort: 10080
@@ -502,20 +583,18 @@ metadata:
 spec:
   ports:
     - name: "http"
-      port: 10080
+      port: 80
       targetPort: http
   selector:
     app: pocketid
 
 ```
 
-## Public Internet: Pangolin
+## Prometheus & Grafana
 
-I use Pangolin for proxying public internet requests into my home network.
+TODO
 
-TODO: [https://app.pangolin.net/](https://app.pangolin.net/)
-
-TODO: Buy the $6/month team Pangolin so I can setup wildcard routing into my homelab.
+[https://github.com/grafana/docker-otel-lgtm](https://github.com/grafana/docker-otel-lgtm)
 
 # Office/Data Stack
 
