@@ -461,10 +461,7 @@ spec:
 
 ## OIDC: Pocket ID
 
-Pocket ID is the smallest and simplest SSO I have ever seen. 
-
-TODO: [https://pocket-id.org/](https://pocket-id.org/)
-
+[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen. 
 
 ```yaml @kube
 ---
@@ -487,9 +484,6 @@ data:
   PUID: "1000"
   TRUST_PROXY: "false"
   PORT: "10080"
-  configfile: |
-    
----
 ---
 apiVersion: v1
 kind: PersistentVolume
@@ -592,9 +586,103 @@ spec:
 
 ## Prometheus & Grafana
 
-TODO
+> TODO: [https://github.com/grafana/docker-otel-lgtm](https://github.com/grafana/docker-otel-lgtm)
 
-[https://github.com/grafana/docker-otel-lgtm](https://github.com/grafana/docker-otel-lgtm)
+```yaml
+# this is intended for demo / testing purposes only, not for production usage
+apiVersion: v1
+kind: Service
+metadata:
+  name: lgtm
+spec:
+  selector:
+    app: lgtm
+  ports:
+    - name: grafana
+      protocol: TCP
+      port: 3000
+      targetPort: 3000
+    - name: tempo
+      protocol: TCP
+      port: 3200
+      targetPort: 3200
+    - name: pyroscope
+      protocol: TCP
+      port: 4040
+      targetPort: 4040
+    - name: otel-grpc
+      protocol: TCP
+      port: 4317
+      targetPort: 4317
+    - name: otel-http
+      protocol: TCP
+      port: 4318
+      targetPort: 4318
+    - name: prometheus
+      protocol: TCP
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lgtm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lgtm
+  template:
+    metadata:
+      labels:
+        app: lgtm
+    spec:
+      containers:
+        - name: lgtm
+          image: grafana/otel-lgtm:latest
+          ports:
+            - containerPort: 3000
+            - containerPort: 3200
+            - containerPort: 4040
+            - containerPort: 4317
+            - containerPort: 4318
+            - containerPort: 9090
+          readinessProbe:
+            exec:
+              command:
+                - cat
+                - /tmp/ready
+          # NOTE: By default OpenShift does not allow writing the root directory.
+          # That's why the data dirs for grafana, prometheus and loki can not be
+          # created and the pod never becomes ready.
+          # See: https://github.com/grafana/docker-otel-lgtm/issues/132
+          volumeMounts:
+            - name: tempo-data
+              mountPath: /data/tempo
+            - name: grafana-data
+              mountPath: /data/grafana
+            - name: loki-data
+              mountPath: /data/loki
+            - name: loki-storage
+              mountPath: /loki
+            - name: p8s-storage
+              mountPath: /data/prometheus
+            - name: pyroscope-storage
+              mountPath: /data/pyroscope
+      volumes:
+        - name: tempo-data
+          emptyDir: {}
+        - name: loki-data
+          emptyDir: {}
+        - name: grafana-data
+          emptyDir: {}
+        - name: loki-storage
+          emptyDir: {}
+        - name: p8s-storage
+          emptyDir: {}
+        - name: pyroscope-storage
+          emptyDir: {}
+```
 
 # Office/Data Stack
 
@@ -603,6 +691,26 @@ Note: Nextcloud was too large and integrated for me to try and setup inside Kube
 ## Notes: Silverbullet
 
 [https://docs.silverbullet.md/Administration/Server/Single%20Sign-On](https://docs.silverbullet.md/Administration/Server/Single%20Sign-On)
+
+```yaml
+services:
+  silverbullet:
+    image: ghcr.io/silverbulletmd/silverbullet:latest
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    ports:
+      - 3000:3000
+```
+
+```
+# For a readonly publish of the ./docs
+docker run -d --restart unless-stopped \
+  --name docs \
+  -p 3000:3000 \
+  -v ./docs:/site:ro \
+  ghcr.io/silverbulletmd/silverbullet:publish
+```
 
 ## Files: CopyParty
 
