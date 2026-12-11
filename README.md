@@ -46,14 +46,34 @@ apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
   extraPortMappings:
-    - containerPort: 80
+    - # HTTP Host based routing
+      containerPort: 80
       hostPort: 80
       listenAddress: "0.0.0.0"
       protocol: tcp
-    - containerPort: 443
+    - # HTTPS Host based routing
+      containerPort: 443
       hostPort: 443
       listenAddress: "0.0.0.0"
       protocol: tcp
+    - # grafana
+      containerPort: 3000
+      hostPort: 3000
+    - # tempo
+      containerPort: 3200
+      hostPort: 3200
+    - # pyroscope
+      containerPort: 4040
+      hostPort: 4040
+    - # otel-grpc
+      containerPort: 4317
+      hostPort: 4317
+    - # otel-http
+      containerPort: 4318
+      hostPort: 4318
+    - # prometheus
+      containerPort: 9090
+      hostPort: 9090
   extraMounts:
     - hostPath: /home/pschwier/Documents/Kubernetes
       containerPath: /data
@@ -642,11 +662,17 @@ spec:
           image: grafana/otel-lgtm:latest
           ports:
             - containerPort: 3000
+              hostPort: 3000 # binds to the kind node hostPort 3000
             - containerPort: 3200
+              hostPort: 3200 # binds to the kind node hostPort 3200
             - containerPort: 4040
+              hostPort: 4040 # binds to the kind node hostPort 4040
             - containerPort: 4317
+              hostPort: 4317 # binds to the kind node hostPort 4317
             - containerPort: 4318
+              hostPort: 4318 # binds to the kind node hostPort 4318
             - containerPort: 9090
+              hostPort: 9090 # binds to the kind node hostPort 9090
           readinessProbe:
             exec:
               command:
