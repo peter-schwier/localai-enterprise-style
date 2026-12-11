@@ -609,56 +609,238 @@ spec:
 > TODO: [https://github.com/grafana/docker-otel-lgtm](https://github.com/grafana/docker-otel-lgtm)
 
 ```yaml
-# this is intended for demo / testing purposes only, not for production usage
+---
 apiVersion: v1
-kind: Service
+kind: Namespace
 metadata:
-  name: lgtm
+  name: prometheus
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: prometheus
+  name: tempo-data
 spec:
-  selector:
-    app: lgtm
-  ports:
-    - name: grafana
-      protocol: TCP
-      port: 3000
-      targetPort: 3000
-    - name: tempo
-      protocol: TCP
-      port: 3200
-      targetPort: 3200
-    - name: pyroscope
-      protocol: TCP
-      port: 4040
-      targetPort: 4040
-    - name: otel-grpc
-      protocol: TCP
-      port: 4317
-      targetPort: 4317
-    - name: otel-http
-      protocol: TCP
-      port: 4318
-      targetPort: 4318
-    - name: prometheus
-      protocol: TCP
-      port: 9090
-      targetPort: 9090
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/tempo-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: prometheus
+  name: tempo-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: tempo-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: prometheus
+  name: grafana-data
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/grafana-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: prometheus
+  name: grafana-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: grafana-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: prometheus
+  name: loki-data
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/loki-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: prometheus
+  name: loki-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: loki-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: prometheus
+  name: loki-storage
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/loki-storage
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: prometheus
+  name: loki-storage
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: loki-storage
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: prometheus
+  name: p8s-storage
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/p8s-storage
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: prometheus
+  name: p8s-storage
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: p8s-storage
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: prometheus
+  name: pyroscope-storage
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/pyroscope-storage
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: prometheus
+  name: pyroscope-storage
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: pyroscope-storage
+  resources:
+    requests:
+      storage: 50Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: lgtm
+  name: prometheus
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: lgtm
+      app: prometheus
   template:
     metadata:
       labels:
-        app: lgtm
+        app: prometheus
     spec:
       containers:
-        - name: lgtm
+        - name: prometheus
           image: grafana/otel-lgtm:latest
           ports:
             - containerPort: 3000
@@ -697,17 +879,57 @@ spec:
               mountPath: /data/pyroscope
       volumes:
         - name: tempo-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: tempo-data
         - name: loki-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: loki-data
         - name: grafana-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: grafana-data
         - name: loki-storage
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: loki-storage
         - name: p8s-storage
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: p8s-storage
         - name: pyroscope-storage
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: pyroscope-storage
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - name: grafana
+      protocol: TCP
+      port: 3000
+      targetPort: 3000
+    - name: tempo
+      protocol: TCP
+      port: 3200
+      targetPort: 3200
+    - name: pyroscope
+      protocol: TCP
+      port: 4040
+      targetPort: 4040
+    - name: otel-grpc
+      protocol: TCP
+      port: 4317
+      targetPort: 4317
+    - name: otel-http
+      protocol: TCP
+      port: 4318
+      targetPort: 4318
+    - name: prometheus
+      protocol: TCP
+      port: 9090
+      targetPort: 9090
+---
 ```
 
 # Office/Data Stack
