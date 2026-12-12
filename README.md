@@ -346,9 +346,16 @@ TODO: Buy the $6/month team Pangolin so I can setup wildcard routing into my hom
 I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
 
 ```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: caddy
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  namespace: caddy
   name: caddy-etc-v2026-12-12-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
 data:
   Caddyfile: |
@@ -374,6 +381,7 @@ data:
 apiVersion: v1
 kind: PersistentVolume
 metadata:
+  namespace: caddy
   name: caddy-data
 spec:
   capacity:
@@ -395,6 +403,7 @@ spec:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
+  namespace: caddy
   name: caddy-data
 spec:
   accessModes: ["ReadWriteOnce"]
@@ -407,6 +416,7 @@ spec:
 apiVersion: v1
 kind: PersistentVolume
 metadata:
+  namespace: caddy
   name: caddy-config
 spec:
   capacity:
@@ -428,6 +438,7 @@ spec:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
+  namespace: caddy
   name: caddy-config
 spec:
   accessModes: ["ReadWriteOnce"]
@@ -440,6 +451,7 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  namespace: caddy
   name: caddy
   labels:
     app: caddy
@@ -976,7 +988,7 @@ metadata:
 spec:
   capacity:
     storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
+  accessModes: ["ReadWriteMany"]
   persistentVolumeReclaimPolicy: Retain
   storageClassName: local-manual
   local:
@@ -996,7 +1008,7 @@ metadata:
   namespace: silverbullet
   name: silverbullet-data
 spec:
-  accessModes: ["ReadWriteOnce"]
+  accessModes: ["ReadWriteMany"]
   storageClassName: local-manual
   volumeName: silverbullet-data
   resources:
