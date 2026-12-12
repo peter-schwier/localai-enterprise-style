@@ -25,7 +25,7 @@ which kind >/dev/null 2>&1 \
 || exec distrobox ephemeral \
   --image ghcr.io/ublue-os/fedora-toolbox:latest \
   --additional-packages 'docker jq kind kubectl' \
-|| exit 101
+|| exit 100
 ```
 
 ## Kubernetes: Kind
@@ -36,7 +36,7 @@ I use [Kind](https://kind.sigs.k8s.io/) to run a "developer" version of Kubernet
 mdsh-lang-kind() {
     [[ "$(kind get clusters 2>&1)" == "kind" ]] \
     || kind create cluster --config - \
-    || exit 102
+    || exit 101
 }
 ```
 
@@ -105,26 +105,33 @@ mdsh-lang-kube() {
     # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
 
     jq --raw-output '.items? | .[]? |
-      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name) \(.spec.local.path // "")"
-    ' | while read -r TYPE NAMESPACE NAME DATA; do
+      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name)"
+    ' | while read -r TYPE NAMESPACE NAME ; do
       if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
       if [ "$TYPE" = "HelmRelease" ]; then 
         printf '%s in %s. Waiting for Ready.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME}
+        kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || exit 102
         printf '%s in %s is Ready. Now check for the deployments and wait for those.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json | wait-on-kube
+        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || exit 103 ; } | wait-on-kube
       elif [ "$TYPE" = "Deployment" ]; then 
         printf '%s in %s. Waiting for available.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME}
+        kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || exit 104
       elif [ "$TYPE" = "PersistentVolume" ]; then
-        printf '%s in %s. Ensure %s exists.\n' ${TYPE}/${NAME} $NAMESPACE $DATA
-        docker exec kind-control-plane mkdir -p $DATA || exit 100
-        docker exec kind-control-plane chown 1000:1000 $DATA || exit 100
+        printf '%s in %s. Finding .spec.local.path .metadata.annotations.uid .metadata.annotations.gid\n' ${TYPE}/${NAME} $NAMESPACE
+        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || exit 105
+        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || exit 105
+        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.gid // "1000"') || exit 105
+        printf '%s in %s. Ensure %s exists as %s.\n' ${TYPE}/${NAME} $NAMESPACE $PV_PATH ${PV_UID}:${PV_GID}
+        if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
+        docker exec kind-control-plane mkdir -p $PV_PATH && \
+        docker exec kind-control-plane chown ${PV_UID}:${PV_GID} $PV_PATH || exit 106
       fi
     done
   }
 
-  { kubectl apply -f - -o=json || exit 103; } | wait-on-kube
+  tmpfile=$(mktemp) && cat > "$tmpfile" || exit 107
+  { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | wait-on-kube || exit $?
+  { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | wait-on-kube || exit $?
 }
 ```
 
@@ -137,9 +144,9 @@ mdsh-lang-kube() {
 I'm using [FluxCD](https://fluxcd.io) for declarative helm chart installation.
 
 ```shell
-kubectl apply -f https://github.com/fluxcd/flux2/releases/latest/download/install.yaml || exit 104
+kubectl apply -f https://github.com/fluxcd/flux2/releases/latest/download/install.yaml || exit 110
 printf '%s\n' 'Waiting for FluxCD to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n flux-system deployment/helm-controller || exit 105
+kubectl wait --for=condition=available --timeout=120s -n flux-system deployment/helm-controller || exit 111
 ```
 
 ## AMD GPU Scheduling inside Kubernetes
@@ -318,7 +325,7 @@ if kubectl get nodes -L feature.node.kubernetes.io/amd-gpu | grep true; then
 	printf '%s\n' 'INFO: Found node with AMD GPU.'
 else
 	printf '%s\n' 'ERROR: Missing node with AMD GPU.'
-	exec bash || exit 112
+	exec bash || exit 120
 fi
 ```
 
@@ -342,7 +349,7 @@ I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but 
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: caddy-etc
+  name: caddy-etc-v2026-12-12-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
 data:
   Caddyfile: |
     {
@@ -359,6 +366,9 @@ data:
     }
     id.schwier.us {
       reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
+    }
+    silverbullet.schwier.us {
+      reverse_proxy http://silverbullet.silverbullet.svc.cluster.local:80
     }
 ---
 apiVersion: v1
@@ -435,6 +445,8 @@ metadata:
     app: caddy
 spec:
   replicas: 1
+  strategy:
+    type: Recreate # Need to kill old Pods before starting new Pods because I am using hostPort.
   selector:
     matchLabels:
       app: caddy
@@ -466,7 +478,7 @@ spec:
       volumes:
         - name: caddy-etc
           configMap:
-            name: caddy-etc
+            name: caddy-etc-v2026-12-12-001
         - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
@@ -552,8 +564,6 @@ spec:
   selector:
     matchLabels:
       app: pocketid
-  strategy:
-    type: Recreate
   template:
     metadata:
       namespace: pocketid
@@ -940,16 +950,113 @@ Note: Nextcloud was too large and integrated for me to try and setup inside Kube
 
 [https://docs.silverbullet.md/Administration/Server/Single%20Sign-On](https://docs.silverbullet.md/Administration/Server/Single%20Sign-On)
 
-```yaml
-services:
-  silverbullet:
-    image: ghcr.io/silverbulletmd/silverbullet:latest
-    restart: unless-stopped
-    volumes:
-      - ./data:/data
-    ports:
-      - 3000:3000
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: silverbullet
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: silverbullet
+  name: silverbullet-config
+data:
+  PGID: "1000"
+  PUID: "1000"
+  SB_PORT: "10080"
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: silverbullet
+  name: silverbullet-data
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/silverbullet-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: silverbullet
+  name: silverbullet-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: silverbullet-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: silverbullet
+  name: silverbullet
+  labels:
+    app: silverbullet
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: silverbullet
+  template:
+    metadata:
+      namespace: silverbullet
+      labels:
+        app: silverbullet
+    spec:
+      containers:
+        - name: silverbullet
+          image: ghcr.io/silverbulletmd/silverbullet:latest
+          ports:
+            - name: "http"
+              containerPort: 10080
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /data
+              name: silverbullet-data
+          envFrom:
+            - configMapRef:
+                name: silverbullet-config
+      restartPolicy: Always
+      volumes:
+        - name: silverbullet-data
+          persistentVolumeClaim:
+            claimName: silverbullet-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: silverbullet
+  name: silverbullet
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+  selector:
+    app: silverbullet
+
 ```
+
+> TODO
 
 ```
 # For a readonly publish of the ./docs
