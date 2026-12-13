@@ -91,6 +91,15 @@ mdsh-lang-kube() {
   #
   # Use the embedded `wait-on-kube` bash function to wait for the immediate and recursive
   # objects to settle before letting the script continue down the markdown file.
+
+  info() {
+    printf '%5s: %7s: %s in %s. %s\n' INFO "$@"
+  }
+
+  fail() {
+    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@"
+    exit $1
+  }
   
   wait-on-kube() {
     # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
@@ -109,27 +118,27 @@ mdsh-lang-kube() {
     ' | while read -r TYPE NAMESPACE NAME ; do
       if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
       if [ "$TYPE" = "HelmRelease" ]; then 
-        printf '%s in %s. Waiting for Ready.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || exit 102
-        printf '%s in %s is Ready. Now check for the deployments and wait for those.\n' ${TYPE}/${NAME} $NAMESPACE
-        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || exit 103 ; } | wait-on-kube
+        info WAITING ${TYPE}/${NAME} $NAMESPACE
+        >/dev/null kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
+        info READY ${TYPE}/${NAME} $NAMESPACE "Now check the deployments and wait for those."
+        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } | wait-on-kube
       elif [ "$TYPE" = "Deployment" ]; then 
-        printf '%s in %s. Waiting for available.\n' ${TYPE}/${NAME} $NAMESPACE
-        kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || exit 104
+        info WAITING ${TYPE}/${NAME} $NAMESPACE
+        >/dev/null kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 104 ${TYPE}/${NAME} $NAMESPACE
+        info READY ${TYPE}/${NAME} $NAMESPACE
       elif [ "$TYPE" = "PersistentVolume" ]; then
-        printf '%s in %s. Finding .spec.local.path .metadata.annotations.uid .metadata.annotations.gid\n' ${TYPE}/${NAME} $NAMESPACE
-        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || exit 105
-        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || exit 105
-        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.gid // "1000"') || exit 105
-        printf '%s in %s. Ensure %s exists as %s.\n' ${TYPE}/${NAME} $NAMESPACE $PV_PATH ${PV_UID}:${PV_GID}
+        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
         if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
         docker exec kind-control-plane mkdir -p $PV_PATH && \
-        docker exec kind-control-plane chown ${PV_UID}:${PV_GID} $PV_PATH || exit 106
+        docker exec kind-control-plane chown ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
       fi
     done
   }
 
-  tmpfile=$(mktemp) && cat > "$tmpfile" || exit 107
+  tmpfile=$(mktemp) && cat > "$tmpfile" || fail 107
   { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | wait-on-kube || exit $?
   { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | wait-on-kube || exit $?
 }
@@ -320,12 +329,14 @@ spec:
           image: 'ghcr.io/tamara1031/k8s-gpu-dra-driver:v0.2.0' # This is the custom image that fixes a logic error. See https://blog.otama-playground.com/en/posts/20260523/202605232000
 ```
 
-```shell
-if kubectl get nodes -L feature.node.kubernetes.io/amd-gpu | grep true; then
-	printf '%s\n' 'INFO: Found node with AMD GPU.'
+### AMD GPU Feature verification
+
+```-shell
+if kubectl get nodes -L feature.node.kubernetes.io/amd-gpu | grep true >/dev/null ; then
+	printf '%5s: %7s: %s\n' INFO READY 'Found node with AMD GPU.'
 else
-	printf '%s\n' 'ERROR: Missing node with AMD GPU.'
-	exec bash || exit 120
+	printf '%5s: %7s: %s\n' ERROR 120 'Missing node with AMD GPU.'
+	exit 120
 fi
 ```
 
@@ -356,7 +367,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: caddy
-  name: caddy-etc-v2026-12-12-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
+  name: caddy-etc-v2026-12-13-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
 data:
   Caddyfile: |
     {
@@ -374,8 +385,8 @@ data:
     id.schwier.us {
       reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
     }
-    silverbullet.schwier.us {
-      reverse_proxy http://silverbullet.silverbullet.svc.cluster.local:80
+    localai.schwier.us {
+      reverse_proxy http://localai.localai.svc.cluster.local:80
     }
 ---
 apiVersion: v1
@@ -490,7 +501,7 @@ spec:
       volumes:
         - name: caddy-etc
           configMap:
-            name: caddy-etc-v2026-12-12-001
+            name: caddy-etc-v2026-12-13-001
         - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
@@ -518,14 +529,14 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: pocketid
-  name: pocketid-config
+  name: pocketid-config-v2026-12-12-001
 data:
   APP_URL: https://id.schwier.us
-  INTERNAL_APP_URL: http://pocketid.pocketid.svc.cluster.local
+  #INTERNAL_APP_URL: http://pocketid.pocketid.svc.cluster.local
   ENCRYPTION_KEY: 66d3d071913d6ff5176488eb2245141193f1398a1675bd51c36444b133edee09
   MAXMIND_LICENSE_KEY: ""
-  PGID: "1000"
-  PUID: "1000"
+  PGID: "65532"
+  PUID: "65532"
   TRUST_PROXY: "false"
   PORT: "10080"
 ---
@@ -534,6 +545,9 @@ kind: PersistentVolume
 metadata:
   namespace: pocketid
   name: pocketid-data
+  annotations:
+    uid: "65532"
+    gid: "65532"
 spec:
   capacity:
     storage: 50Gi
@@ -560,6 +574,44 @@ spec:
   accessModes: ["ReadWriteOnce"]
   storageClassName: local-manual
   volumeName: pocketid-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: pocketid
+  name: pocketid-cache
+  annotations:
+    uid: "65532"
+    gid: "65532"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/pocketid-cache
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: pocketid
+  name: pocketid-cache
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: pocketid-cache
   resources:
     requests:
       storage: 50Gi
@@ -592,9 +644,12 @@ spec:
           volumeMounts:
             - mountPath: /app/data
               name: pocketid-data
+          volumeMounts:
+            - mountPath: /app/cache
+              name: pocketid-cache
           envFrom:
             - configMapRef:
-                name: pocketid-config
+                name: pocketid-config-v2026-12-12-001
           livenessProbe:
             exec:
               command:
@@ -609,6 +664,9 @@ spec:
         - name: pocketid-data
           persistentVolumeClaim:
             claimName: pocketid-data
+        - name: pocketid-cache
+          persistentVolumeClaim:
+            claimName: pocketid-cache
 
 ---
 apiVersion: v1
@@ -958,12 +1016,367 @@ spec:
 
 Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
 
-## Notes: Silverbullet
+> TODO: https://www.xwiki.org/xwiki/bin/view/Main/WebHome?ref=selfh.st
+> TODO: https://about.gitea.com/
 
-[https://docs.silverbullet.md/Administration/Server/Single%20Sign-On](https://docs.silverbullet.md/Administration/Server/Single%20Sign-On)
+## Notes: TODO
+
+I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't work with Pocket ID.
+
+
+
+## Files: CopyParty
+
+[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
+
+# AI/LLM Stack
+
+## Chat Interface: ??TODO??
+
+TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
+
+TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
+
+## LLM Broker: AgentGateway
+
+TODO: [https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/)
+
+A more traditionally Enterprise application would be [LiteLLM](https://docs.litellm.ai/) or [Bifrost](https://docs.getbifrost.ai/), but both of those locked OIDC behind enterprise pricing, which I am not willing to entertain for my homelab setup.
+
+## Local AI: LocalAI
+
+> TODO: [https://localai.io/docs/administration/authentication/index.html#disabling-local-authentication](https://localai.io/docs/administration/authentication/index.html#disabling-local-authentication)
 
 
 ```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: localai
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  namespace: localai
+  name: amd-gpu
+  annotations:
+    source: https://blog.otama-playground.com/en/posts/20260523/202605232000
+spec:
+  devices:
+    requests:
+    - name: gpu
+      exactly:
+        deviceClassName: gpu.amd.com
+        allocationMode: ExactCount
+        count: 1
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: localai
+  name: localai-models
+  annotations:
+    uig: "10001"
+    gid: "10001"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/localai-models
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: localai
+  name: localai-models
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: localai-models
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: localai
+  name: localai-backends
+  annotations:
+    uig: "10001"
+    gid: "10001"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/localai-backends
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: localai
+  name: localai-backends
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: localai-backends
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: localai
+  name: localai-data
+  annotations:
+    uig: "10001"
+    gid: "10001"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/localai-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: localai
+  name: localai-data
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: local-manual
+  volumeName: localai-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: localai
+  name: localai-configuration
+  annotations:
+    uig: "10001"
+    gid: "10001"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/localai-configuration
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: localai
+  name: localai-configuration
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: localai-configuration
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: localai
+  name: localai-env-v2026-12-12-002
+data:
+  HSA_OVERRIDE_GFX_VERSION: "11.5.1" # Tells the HSA runtime to use gfx1151 code objects. Only for images built on a ROCm release that does not know gfx1151 natively; the ROCm 10.1 images do not need it
+  ROCBLAS_USE_HIPBLASLT: "1" # Prefer hipBLASLt over rocBLAS for GEMM (required for gfx1151)
+  HSA_XNACK: "1" # Enable XNACK (memory-fault retry) for APU unified memory
+  HSA_ENABLE_SDMA: "0" # Disable SDMA engine: causes hangs on APU/iGPU configs
+  LOCALAI_OIDC_ISSUER: https://id.schwier.us
+  # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
+  LOCALAI_OIDC_CLIENT_ID: "40b5f697-37b6-425f-84b7-ee1b419e4a60"
+  LOCALAI_OIDC_CLIENT_SECRET: "m2UUOnYt4yktpF49PZWyQouesFpTlajJ"
+  LOCALAI_BASE_URL: https://localai.schwier.us
+  # LOCALAI_OIDC_CALLBACK: "{LOCALAI_BASE_URL}/api/auth/oidc/callback" # Annotation for setting up the OIDC, no effect on the LocalAI application.
+  LOCALAI_ADMIN_EMAIL: peter@schwier.us
+  LOCALAI_DISABLE_LOCAL_AUTH: "true"
+  LOCALAI_REGISTRATION_MODE: approval
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: localai
+  name: localai
+  labels:
+    app: localai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: localai
+  template:
+    metadata:
+      labels:
+        app: localai
+    spec:
+      resourceClaims:
+        - name: gpu
+          resourceClaimName: amd-gpu
+      containers:
+        - name: localai
+          image: docker.io/localai/localai:v5.2.0-gpu-vulkan
+          #image: docker.io/localai/localai:v5.2.0-gpu-hipblas
+          imagePullPolicy: Always
+          resources:
+            claims:
+              - name: gpu
+          args:
+            - --allow-insecure-public-bind
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: localai-env-v2026-12-12-002
+          volumeMounts:
+            - name: localai-models
+              mountPath: /models
+            - name: localai-backends
+              mountPath: /backends
+            - name: localai-data
+              mountPath: /data
+            - name: localai-configuration
+              mountPath: /configuration
+      volumes:
+        - name: localai-models
+          persistentVolumeClaim:
+            claimName: localai-models
+        - name: localai-backends
+          persistentVolumeClaim:
+            claimName: localai-backends
+        - name: localai-data
+          persistentVolumeClaim:
+            claimName: localai-data
+        - name: localai-configuration
+          persistentVolumeClaim:
+            claimName: localai-configuration
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: localai
+  name: localai
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+  selector:
+    app: localai
+```
+
+## Local Image/Video AI: ComfyUI
+
+## Cloud AI: Open Router
+
+TODO: [https://openrouter.ai/](https://openrouter.ai/)
+
+## TODO: Paperclip
+
+## TODO: Langfuse
+
+# TODO: Remaining Links I need to organize
+
+https://1667.ai/
+
+https://github.com/prolix-oc/Lumiverse
+
+https://github.com/vegu-ai/talemate
+
+https://github.com/p-e-w/waidrin
+
+https://portabase.io/?ref=selfh.st
+
+https://docs.borgui.com/?ref=selfh.st
+
+https://docs.js.wiki/admin/auth/oidc
+
+https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
+
+https://github.com/ArchiveBox/ArchiveBox/wiki/Setting-up-Authentication#saml--oauth2--openid-authentication
+
+https://nodered.org/docs/user-guide/runtime/securing-node-red#oauthopenid-based-authentication
+
+https://github.com/janeczku/calibre-web/wiki/OAuth-Login-with-Github-and-Google#setup
+
+https://coder.com/docs/install/server/kubernetes and https://coder.com/docs/admin/users/oidc-auth
+
+https://docs.karakeep.com/configuration/environment-variables#authentication--signup
+
+https://framagit.org/framasoft/peertube/official-plugins/-/tree/master/peertube-plugin-auth-openid-connect
+
+[https://github.com/punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
+
+[https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md](https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md)
+
+[https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks](https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks)
+
+[https://docs.kasm.com/docs/tutorials/install/kubernetes](https://docs.kasm.com/docs/tutorials/install/kubernetes)
+
+[https://kagent.dev/](https://kagent.dev/)
+
+Rin Chat
+
+Brave & Surfingkeys
+
+[https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/](https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/)
+
+
+
+```yaml -@kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1067,220 +1480,3 @@ spec:
     app: silverbullet
 
 ```
-
-> TODO
-
-```
-# For a readonly publish of the ./docs
-docker run -d --restart unless-stopped \
-  --name docs \
-  -p 3000:3000 \
-  -v ./docs:/site:ro \
-  ghcr.io/silverbulletmd/silverbullet:publish
-```
-
-## Files: CopyParty
-
-[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
-
-# AI/LLM Stack
-
-## Chat Interface: ??TODO??
-
-TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
-
-TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
-
-## LLM Broker: AgentGateway
-
-TODO: [https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/)
-
-A more traditionally Enterprise application would be [LiteLLM](https://docs.litellm.ai/) or [Bifrost](https://docs.getbifrost.ai/), but both of those locked OIDC behind enterprise pricing, which I am not willing to entertain for my homelab setup.
-
-## Local AI: LocalAI
-
-[https://localai.io/docs/administration/authentication/index.html#disabling-local-authentication](https://localai.io/docs/administration/authentication/index.html#disabling-local-authentication)
-
-```
-
-# Peter's Local AI Setup
-# Create it here, so the ResouceClaim can be in local-ai
-kubectl apply -f - <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: local-ai
-  labels:
-    name: local-ai
-EOF
-
-# REF: https://blog.otama-playground.com/en/posts/20260523/202605232000
-kubectl apply -f - <<EOF
-apiVersion: resource.k8s.io/v1
-kind: ResourceClaim
-metadata:
-  namespace: local-ai
-  name: amd-gpu
-spec:
-  devices:
-    requests:
-    - name: gpu
-      exactly:
-        deviceClassName: gpu.amd.com
-        allocationMode: ExactCount
-        count: 1
-EOF
-
-
-kubectl apply -f - <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: local-ai
-  labels:
-    name: local-ai
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: local-ai
-  name: localai-models
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: local-ai
-  name: localai-backends
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: local-ai
-  name: localai-configuration
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: local-ai
-  name: localai-data
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: v1
-kind: Service
-metadata:
-  namespace: local-ai
-  name: local-ai
-spec:
-  selector:
-    app: local-ai
-  ports:
-    - name: http
-      port: 80
-      targetPort: "http"
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  namespace: local-ai
-  name: localai
-  labels:
-    app: local-ai
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: local-ai
-  template:
-    metadata:
-      labels:
-        app: local-ai
-    spec:
-      resourceClaims:
-        - name: gpu
-          resourceClaimName: amd-gpu
-      containers:
-        - name: local-ai
-          image: docker.io/localai/localai:v5.0.1-gpu-vulkan
-          imagePullPolicy: Always
-          resources:
-            claims:
-              - name: gpu
-          args:
-            - --allow-insecure-public-bind
-          env:
-            - { "name": "HSA_OVERRIDE_GFX_VERSION", "value": "11.5.1" }
-            - { "name": "HSA_XNACK", "value": "1" }
-          ports:
-            - name: http
-              containerPort: 8080
-          volumeMounts:
-            - name: models
-              mountPath: /models
-            - name: backends
-              mountPath: /backends
-            - name: configuration
-              mountPath: /configuration
-            - name: data
-              mountPath: /data
-      volumes:
-        - name: models
-          persistentVolumeClaim:
-            claimName: localai-models
-        - name: backends
-          persistentVolumeClaim:
-            claimName: localai-backends
-        - name: configuration
-          persistentVolumeClaim:
-            claimName: localai-configuration
-        - name: data
-          persistentVolumeClaim:
-            claimName: localai-data
-EOF
-```
-
-## Local Image/Video AI: ComfyUI
-
-## Cloud AI: Open Router
-
-TODO: [https://openrouter.ai/](https://openrouter.ai/)
-
-## TODO: Paperclip
-
-## TODO: Langfuse
-
-# TODO: Remaining Links I need to organize
-
-[https://github.com/punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
-
-[https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md](https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md)
-
-[https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks](https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks)
-
-[https://docs.kasm.com/docs/tutorials/install/kubernetes](https://docs.kasm.com/docs/tutorials/install/kubernetes)
-
-[https://kagent.dev/](https://kagent.dev/)
-
-Rin Chat
-
-Brave & Surfingkeys
-
-[https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/](https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/)
