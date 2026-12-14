@@ -144,10 +144,6 @@ mdsh-lang-kube() {
 }
 ```
 
-### Translating Docker Compose to Kubernetes
-
-> TODO: Use [https://github.com/kubernetes/kompose](https://github.com/kubernetes/kompose) to convert docker compose files to kubernetes configs.
-
 ## Declarative Helm Charts: Flux CD
 
 I'm using [FluxCD](https://fluxcd.io) for declarative helm chart installation.
@@ -345,12 +341,7 @@ fi
 
 ## Public Internet: Pangolin
 
-I use Pangolin for proxying public internet requests into my home network.
-
-TODO: [https://app.pangolin.net/](https://app.pangolin.net/)
-
-TODO: Buy the $6/month team Pangolin so I can setup wildcard routing into my homelab.
-
+I use [Pangolin](https://app.pangolin.net/) for proxying public internet requests into my home network. That means that I can use addresses like https://*.schwier.us/ and they will be proxied to my home computer, then connect to https://127.0.0.1:443/ with a Hosts header so it routes correctly.  This costs me under $10/month for a single user team so I can setup wildcard routing into my homelab.
 
 ## Kubernetes Routing: Caddy
 
@@ -1045,8 +1036,7 @@ A more traditionally Enterprise application would be [LiteLLM](https://docs.lite
 
 ## Local AI: LocalAI
 
-> TODO: [https://localai.io/docs/administration/authentication/index.html#disabling-local-authentication](https://localai.io/docs/administration/authentication/index.html#disabling-local-authentication)
-
+> TODO
 
 ```yaml @kube
 ---
@@ -1330,13 +1320,9 @@ TODO: [https://openrouter.ai/](https://openrouter.ai/)
 
 # TODO: Remaining Links I need to organize
 
-https://1667.ai/
+https://docs.karakeep.com/configuration/environment-variables#authentication--signup
 
 https://github.com/prolix-oc/Lumiverse
-
-https://github.com/vegu-ai/talemate
-
-https://github.com/p-e-w/waidrin
 
 https://portabase.io/?ref=selfh.st
 
@@ -1354,7 +1340,6 @@ https://github.com/janeczku/calibre-web/wiki/OAuth-Login-with-Github-and-Google#
 
 https://coder.com/docs/install/server/kubernetes and https://coder.com/docs/admin/users/oidc-auth
 
-https://docs.karakeep.com/configuration/environment-variables#authentication--signup
 
 https://framagit.org/framasoft/peertube/official-plugins/-/tree/master/peertube-plugin-auth-openid-connect
 
