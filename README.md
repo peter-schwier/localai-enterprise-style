@@ -358,7 +358,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: caddy
-  name: caddy-etc-v2026-12-13-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
+  name: caddy-etc-v2026-12-15-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
 data:
   Caddyfile: |
     {
@@ -378,6 +378,9 @@ data:
     }
     localai.schwier.us {
       reverse_proxy http://localai.localai.svc.cluster.local:80
+    }
+    karakeep.schwier.us {
+      reverse_proxy http://karakeep.karakeep.svc.cluster.local:80
     }
 ---
 apiVersion: v1
@@ -492,7 +495,7 @@ spec:
       volumes:
         - name: caddy-etc
           configMap:
-            name: caddy-etc-v2026-12-13-001
+            name: caddy-etc-v2026-12-15-001
         - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
@@ -526,8 +529,8 @@ data:
   #INTERNAL_APP_URL: http://pocketid.pocketid.svc.cluster.local
   ENCRYPTION_KEY: 66d3d071913d6ff5176488eb2245141193f1398a1675bd51c36444b133edee09
   MAXMIND_LICENSE_KEY: ""
-  PGID: "65532"
-  PUID: "65532"
+  PGID: "1000"
+  PUID: "1000"
   TRUST_PROXY: "false"
   PORT: "10080"
 ---
@@ -537,8 +540,8 @@ metadata:
   namespace: pocketid
   name: pocketid-data
   annotations:
-    uid: "65532"
-    gid: "65532"
+    uid: "1000"
+    gid: "1000"
 spec:
   capacity:
     storage: 50Gi
@@ -575,8 +578,8 @@ metadata:
   namespace: pocketid
   name: pocketid-cache
   annotations:
-    uid: "65532"
-    gid: "65532"
+    uid: "1000"
+    gid: "1000"
 spec:
   capacity:
     storage: 50Gi
@@ -635,7 +638,6 @@ spec:
           volumeMounts:
             - mountPath: /app/data
               name: pocketid-data
-          volumeMounts:
             - mountPath: /app/cache
               name: pocketid-cache
           envFrom:
@@ -1003,22 +1005,6 @@ spec:
 ---
 ```
 
-# Office/Data Stack
-
-Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
-
-> TODO: https://www.xwiki.org/xwiki/bin/view/Main/WebHome?ref=selfh.st
-> TODO: https://about.gitea.com/
-
-## Notes: TODO
-
-I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't work with Pocket ID.
-
-
-
-## Files: CopyParty
-
-[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
 
 # AI/LLM Stack
 
@@ -1217,7 +1203,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: localai
-  name: localai-env-v2026-12-12-002
+  name: localai-env-v2026-12-15-001
 data:
   HSA_OVERRIDE_GFX_VERSION: "11.5.1" # Tells the HSA runtime to use gfx1151 code objects. Only for images built on a ROCm release that does not know gfx1151 natively; the ROCm 10.1 images do not need it
   ROCBLAS_USE_HIPBLASLT: "1" # Prefer hipBLASLt over rocBLAS for GEMM (required for gfx1151)
@@ -1225,8 +1211,8 @@ data:
   HSA_ENABLE_SDMA: "0" # Disable SDMA engine: causes hangs on APU/iGPU configs
   LOCALAI_OIDC_ISSUER: https://id.schwier.us
   # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
-  LOCALAI_OIDC_CLIENT_ID: "40b5f697-37b6-425f-84b7-ee1b419e4a60"
-  LOCALAI_OIDC_CLIENT_SECRET: "m2UUOnYt4yktpF49PZWyQouesFpTlajJ"
+  LOCALAI_OIDC_CLIENT_ID: "27074d97-be0f-4bd0-8caa-a7b9e9a101d0"
+  LOCALAI_OIDC_CLIENT_SECRET: "jwU4SvkZWTLjEAyMXif05i3DKIDBxcUi"
   LOCALAI_BASE_URL: https://localai.schwier.us
   # LOCALAI_OIDC_CALLBACK: "{LOCALAI_BASE_URL}/api/auth/oidc/callback" # Annotation for setting up the OIDC, no effect on the LocalAI application.
   LOCALAI_ADMIN_EMAIL: peter@schwier.us
@@ -1269,7 +1255,7 @@ spec:
               protocol: TCP
           envFrom:
             - configMapRef:
-                name: localai-env-v2026-12-12-002
+                name: localai-env-v2026-12-15-001
           volumeMounts:
             - name: localai-models
               mountPath: /models
@@ -1318,9 +1304,272 @@ TODO: [https://openrouter.ai/](https://openrouter.ai/)
 
 ## TODO: Langfuse
 
+
+# Office/Data Stack
+
+Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
+
+> TODO: https://www.xwiki.org/xwiki/bin/view/Main/WebHome?ref=selfh.st
+> TODO: https://about.gitea.com/
+
+## Bookmarks: Karakeep
+
+[Karakeep](https://karakeep.com/) is a self-hosted cloud bookmark manager. It can also act to snapshot the page bookmarked. It also has an [MCP server](https://docs.karakeep.com/integrations/mcp).
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: karakeep
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: karakeep
+  name: karakeep-env-v2026-12-15-005
+data:
+  NEXTAUTH_URL: https://karakeep.schwier.us
+  MEILI_ADDR: http://meilisearch:7700
+  BROWSER_WEB_URL: http://chrome:9222
+  DATA_DIR: /data
+  DISABLE_SIGNUPS: "false"
+  DISABLE_PASSWORD_AUTH: "true"
+  OAUTH_AUTO_REDIRECT: "true"
+  OAUTH_WELLKNOWN_URL: https://id.schwier.us/.well-known/openid-configuration
+  OAUTH_CLIENT_ID: "fdecda8c-4b02-47a4-ae9a-0ed9890549ac"
+  OAUTH_CLIENT_SECRET: "2XWFiKyP1cHGhbK8nZbvq6C0nLhKZngE"
+  OAUTH_PROVIDER_NAME: "PocketID"
+  MEILI_NO_ANALYTICS: "true"
+  NEXTAUTH_SECRET: 877bd2ab83be36101aec0541162945b6c13158fa08acf0aa2d46220a2d2a22b8
+  MEILI_MASTER_KEY: d2c283a65c6514623dec52db8fecf1e4d6c533ae4971de9576bb092131af7805
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: karakeep
+  name: chrome
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: chrome
+  template:
+    metadata:
+      labels:
+        app: chrome
+    spec:
+      containers:
+        - name: chrome
+          image: ghcr.io/karakeep-app/karakeep-chrome:release
+          args:
+            - --disable-gpu
+            - --disable-dev-shm-usage
+            - --hide-scrollbars
+            - --disable-blink-features=AutomationControlled
+            - --window-size=1440,900
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: karakeep
+  name: chrome
+spec:
+  selector:
+    app: chrome
+  ports:
+    - protocol: TCP
+      port: 9222
+      targetPort: 9222
+  type: ClusterIP
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: karakeep
+  name: karakeep-meilisearch
+  annotations:
+    uig: "1000"
+    gid: "1000"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/karakeep-meilisearch
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: karakeep
+  name: karakeep-meilisearch
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: karakeep-meilisearch
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: karakeep
+  name: meilisearch
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meilisearch
+  template:
+    metadata:
+      labels:
+        app: meilisearch
+    spec:
+      containers:
+        - name: meilisearch
+          image: getmeili/meilisearch:v1.55.0
+          env:
+            - name: MEILI_NO_ANALYTICS
+              value: "true"
+          volumeMounts:
+            - mountPath: /meili_data
+              name: karakeep-meilisearch
+          envFrom:
+            - configMapRef:
+                name: karakeep-env-v2026-12-15-005
+      volumes:
+        - name: karakeep-meilisearch
+          persistentVolumeClaim:
+            claimName: karakeep-meilisearch
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: karakeep
+  name: meilisearch
+spec:
+  selector:
+    app: meilisearch
+  ports:
+    - protocol: TCP
+      port: 7700
+      targetPort: 7700
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: karakeep
+  name: karakeep-data
+  annotations:
+    uig: "1000"
+    gid: "1000"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/karakeep-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: karakeep
+  name: karakeep-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: karakeep-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: karakeep
+  name: karakeep
+  labels:
+    app: karakeep
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: karakeep
+  template:
+    metadata:
+      labels:
+        app: karakeep
+    spec:
+      containers:
+        - name: karakeep
+          image: ghcr.io/karakeep-app/karakeep:0.36.0
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: karakeep-env-v2026-12-15-005
+          volumeMounts:
+            - name: karakeep-data
+              mountPath: /data
+      volumes:
+        - name: karakeep-data
+          persistentVolumeClaim:
+            claimName: karakeep-data
+        - name: karakeep-meilisearch
+          persistentVolumeClaim:
+            claimName: karakeep-meilisearch
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: karakeep
+  name: karakeep
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+  selector:
+    app: karakeep
+```
+
+## Notes: TODO
+
+I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't work with Pocket ID.
+
+
+
+## Files: CopyParty
+
+[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
+
 # TODO: Remaining Links I need to organize
 
-https://docs.karakeep.com/configuration/environment-variables#authentication--signup
 
 https://github.com/prolix-oc/Lumiverse
 
