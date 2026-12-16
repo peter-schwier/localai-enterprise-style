@@ -83,6 +83,10 @@ The following defines how the `yaml @kube` blocks will be applied to the Kind in
 
 ```bash @mdsh
 
+mdsh-lang--kube() {
+  kubectl delete -f -
+}
+
 mdsh-lang-kube() {
   # Apply kubernetes YAML config objects to kubernetes and wait for them to settle.
   #
@@ -358,7 +362,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: caddy
-  name: caddy-etc-v2026-12-16-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
+  name: caddy-etc-v2026-12-16-002 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
 data:
   Caddyfile: |
     {
@@ -384,6 +388,9 @@ data:
     }
     lumiverse.schwier.us {
       reverse_proxy http://lumiverse.lumiverse.svc.cluster.local:80
+    }
+    silverbullet.schwier.us {
+      reverse_proxy http://silverbullet.silverbullet.svc.cluster.local:80
     }
 ---
 apiVersion: v1
@@ -498,7 +505,7 @@ spec:
       volumes:
         - name: caddy-etc
           configMap:
-            name: caddy-etc-v2026-12-16-001
+            name: caddy-etc-v2026-12-16-002
         - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
@@ -1680,6 +1687,8 @@ I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't w
 
 
 
+
+
 ## Files: CopyParty
 
 [https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
@@ -1725,6 +1734,8 @@ Brave & Surfingkeys
 
 
 ```yaml -@kube
+# Broken until further notice.
+# 2026-12-16T21:10:08.199390877Z 2026-12-16T21:10:08.199161Z  WARN silverbullet_server::auth::oidc::client: OIDC discovery failed error=Validation error: unexpected issuer URI `https://id.schwier.us` (expected `https://id.schwier.us/`)
 ---
 apiVersion: v1
 kind: Namespace
@@ -1740,6 +1751,7 @@ data:
   PGID: "1000"
   PUID: "1000"
   SB_PORT: "10080"
+  SB_FOLDER: "/data"
 ---
 apiVersion: v1
 kind: PersistentVolume
