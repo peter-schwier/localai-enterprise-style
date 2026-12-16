@@ -358,7 +358,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: caddy
-  name: caddy-etc-v2026-12-15-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
+  name: caddy-etc-v2026-12-16-001 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
 data:
   Caddyfile: |
     {
@@ -376,11 +376,14 @@ data:
     id.schwier.us {
       reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
     }
+    karakeep.schwier.us {
+      reverse_proxy http://karakeep.karakeep.svc.cluster.local:80
+    }
     localai.schwier.us {
       reverse_proxy http://localai.localai.svc.cluster.local:80
     }
-    karakeep.schwier.us {
-      reverse_proxy http://karakeep.karakeep.svc.cluster.local:80
+    lumiverse.schwier.us {
+      reverse_proxy http://lumiverse.lumiverse.svc.cluster.local:80
     }
 ---
 apiVersion: v1
@@ -495,7 +498,7 @@ spec:
       volumes:
         - name: caddy-etc
           configMap:
-            name: caddy-etc-v2026-12-15-001
+            name: caddy-etc-v2026-12-16-001
         - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
@@ -1010,9 +1013,125 @@ spec:
 
 ## Chat Interface: ??TODO??
 
-TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
+> TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
 
-TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
+> TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
+
+
+https://github.com/prolix-oc/Lumiverse
+
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lumiverse
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: lumiverse
+  name: lumiverse-env-v2026-12-16-004
+data:
+  OWNER_USERNAME: admin
+  OWNER_PASSWORD: 7ae11fd0b56232ece6f6ebcc83727c1b20e2853455c6a8f5e7c5026f070f20e9
+  PORT: "10080"
+  TRUST_ANY_ORIGIN: "true"
+  TRUSTED_ORIGINS: https://lumiverse.schwier.us
+  DATA_DIR: /app/data
+  AUTH_BASE_URL: https://lumiverse.schwier.us
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: lumiverse
+  name: lumiverse-data
+  annotations:
+    uig: "1000"
+    gid: "1000"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/lumiverse-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: lumiverse
+  name: lumiverse-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: lumiverse-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+  labels:
+    app: lumiverse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lumiverse
+  template:
+    metadata:
+      labels:
+        app: lumiverse
+    spec:
+      containers:
+        - name: lumiverse
+          image: ghcr.io/prolix-oc/lumiverse@sha256:fa19b097a0293fe11fd9b07cc756f18e03352c50d6bc256c1ff9c8c2018ee6ff # No tagged versions. So I had to use the hash for what was latest on 2026-12-16.
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 10080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: lumiverse-env-v2026-12-16-004
+          volumeMounts:
+            - name: lumiverse-data
+              mountPath: /app/data
+      volumes:
+        - name: lumiverse-data
+          persistentVolumeClaim:
+            claimName: lumiverse-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+  selector:
+    app: lumiverse
+```
+
+
 
 ## LLM Broker: AgentGateway
 
@@ -1539,9 +1658,6 @@ spec:
         - name: karakeep-data
           persistentVolumeClaim:
             claimName: karakeep-data
-        - name: karakeep-meilisearch
-          persistentVolumeClaim:
-            claimName: karakeep-meilisearch
 
 ---
 apiVersion: v1
@@ -1570,8 +1686,6 @@ I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't w
 
 # TODO: Remaining Links I need to organize
 
-
-https://github.com/prolix-oc/Lumiverse
 
 https://portabase.io/?ref=selfh.st
 
