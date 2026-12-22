@@ -70,19 +70,51 @@ mdsh-lang-kube() {
   # Input: YAML document stream
   # Output: Console messages.
   #
-  # Use the embedded `wait-on-kube` bash function to wait for the immediate and recursive
+  # Use the embedded `await-kube` bash function to wait for the immediate and recursive
   # objects to settle before letting the script continue down the markdown file.
 
   info() {
-    printf '%5s: %7s: %s in %s. %s\n' INFO "$@"
+    printf '%5s: %7s: %s in %s. %s\n' INFO "$@" >/dev/tty
   }
 
   fail() {
-    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@"
+    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@" >/dev/tty
     exit $1
   }
+
+  filter-kube() {
+    # Filter kubernetes YAML config objects to avoid overwriting existing objects that must not change, and apply randomization on creation.
+    #
+    # Input: YAML document stream
+    # Output: YAML document stream
+    #
+    # Iterate over each YAML document in the stream, if a document that should be filtered, then either update with random values, or filter out of the document stream.
+
+    local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+    # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
+    # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
+    yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
+      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+      if [ "$TYPE" = "Secret" ]; then 
+        export TYPE NAMESPACE NAME
+        if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
+          info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
+          yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
+        else
+          info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
+          export RANDHEX32=$(openssl rand -hex 32)
+          export RANDHEX32_2=$(openssl rand -hex 32)
+          export RANDHEX32_3=$(openssl rand -hex 32)
+          yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
+        fi
+      fi
+    done
+
+    cat "$tmpfile" && rm "$tmpfile"
+  }
   
-  wait-on-kube() {
+  await-kube() {
     # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
     # 
     # Input: JSON output from `kubectl -o=json ...`.
@@ -102,7 +134,7 @@ mdsh-lang-kube() {
         info WAITING ${TYPE}/${NAME} $NAMESPACE
         >/dev/null kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
         info READY ${TYPE}/${NAME} $NAMESPACE "Now check the deployments and wait for those."
-        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } | wait-on-kube
+        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } | await-kube
       elif [ "$TYPE" = "Deployment" ]; then 
         info WAITING ${TYPE}/${NAME} $NAMESPACE
         >/dev/null kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 104 ${TYPE}/${NAME} $NAMESPACE
@@ -119,29 +151,12 @@ mdsh-lang-kube() {
     done
   }
 
-  tmpfile=$(mktemp) && cat > "$tmpfile" || fail 107
-
-  # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
-  # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
-  yq 'select(.apiVersion == "v1" and .kind == "Secret") | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
-    if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
-    export TYPE NAMESPACE NAME
-    if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
-      info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
-      yq --inplace 'select((.apiVersion == "v1" and .kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
-    else
-      info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
-      export RANDHEX32=$(openssl rand -hex 32)
-      export RANDHEX32_2=$(openssl rand -hex 32)
-      export RANDHEX32_3=$(openssl rand -hex 32)
-      yq --inplace '(select(.apiVersion == "v1" and .kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
-    fi
-  done
+  tmpfile=$(mktemp) && filter-kube > "$tmpfile" || fail 107
 
   # First apply the kube yaml file.
-  { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | wait-on-kube || exit $?
+  { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | await-kube || exit $?
   # Then get the resources and wait in case this is a re-apply, when they already exist.
-  { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | wait-on-kube || exit $?
+  { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | await-kube || exit $?
 }
 ```
 
