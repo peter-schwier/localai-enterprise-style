@@ -24,7 +24,7 @@ However, Bazzite is an atomic operating system. And the *correct* way to work wi
 which kind >/dev/null 2>&1 \
 || exec distrobox ephemeral \
   --image ghcr.io/ublue-os/fedora-toolbox:latest \
-  --additional-packages 'docker jq kind kubectl' \
+  --additional-packages 'docker jq kind kubectl yq' \
 || exit 100
 ```
 
@@ -45,38 +45,15 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
+  extraMounts:
+    - hostPath: /home/pschwier/Documents/Kubernetes
+      containerPath: /data
   extraPortMappings:
     - # HTTP Host based routing
       containerPort: 80
       hostPort: 80
       listenAddress: "0.0.0.0"
       protocol: tcp
-    - # HTTPS Host based routing
-      containerPort: 443
-      hostPort: 443
-      listenAddress: "0.0.0.0"
-      protocol: tcp
-    - # grafana
-      containerPort: 3000
-      hostPort: 3000
-    - # tempo
-      containerPort: 3200
-      hostPort: 3200
-    - # pyroscope
-      containerPort: 4040
-      hostPort: 4040
-    - # otel-grpc
-      containerPort: 4317
-      hostPort: 4317
-    - # otel-http
-      containerPort: 4318
-      hostPort: 4318
-    - # prometheus
-      containerPort: 9090
-      hostPort: 9090
-  extraMounts:
-    - hostPath: /home/pschwier/Documents/Kubernetes
-      containerPath: /data
 ```
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
@@ -143,7 +120,27 @@ mdsh-lang-kube() {
   }
 
   tmpfile=$(mktemp) && cat > "$tmpfile" || fail 107
+
+  # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
+  # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
+  yq 'select(.apiVersion == "v1" and .kind == "Secret") | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
+    if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+    export TYPE NAMESPACE NAME
+    if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
+      info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
+      yq --inplace 'select((.apiVersion == "v1" and .kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
+    else
+      info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
+      export RANDHEX32=$(openssl rand -hex 32)
+      export RANDHEX32_2=$(openssl rand -hex 32)
+      export RANDHEX32_3=$(openssl rand -hex 32)
+      yq --inplace '(select(.apiVersion == "v1" and .kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
+    fi
+  done
+
+  # First apply the kube yaml file.
   { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | wait-on-kube || exit $?
+  # Then get the resources and wait in case this is a re-apply, when they already exist.
   { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | wait-on-kube || exit $?
 }
 ```
@@ -347,171 +344,103 @@ fi
 
 I use [Pangolin](https://app.pangolin.net/) for proxying public internet requests into my home network. That means that I can use addresses like https://*.schwier.us/ and they will be proxied to my home computer, then connect to https://127.0.0.1:443/ with a Hosts header so it routes correctly.  This costs me under $10/month for a single user team so I can setup wildcard routing into my homelab.
 
-## Kubernetes Routing: Caddy
+## Kubernetes Routing: [Envoy Gateway](https://gateway.envoyproxy.io/)
 
-I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
+I currently have it working using HTTP port 80 and Host routing.  I need to figure out how to do a self signed cert on HTTPS port 443. But I can do that later.  I used, [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/) to implement the EnvoyProxy needed for hostPort.
+
 
 ```yaml @kube
 ---
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: caddy
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  namespace: caddy
-  name: caddy-etc-v2026-12-16-002 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
-data:
-  Caddyfile: |
-    {
-      http_port  10080 # Internal port used by the pod for kubernetes pod networking
-      https_port 10443 # Internal port used by the pod for kubernetes pod networking
-      admin off # All configuration happens via the Caddyfile and restarting the server
-      persist_config off # Don't try to write the Caddyfile because the volume mount is read-only
-      email peter@schwier.us
-      local_certs # Don't bother using public ACME CA yet. Comment this out when ready to put on the public internet.
-      skip_install_trust # Running in a k8s pod, can't install certs on the host system.
-    }
-    localhost {
-      respond "Hello from Caddy on Kubernetes!"
-    }
-    id.schwier.us {
-      reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
-    }
-    karakeep.schwier.us {
-      reverse_proxy http://karakeep.karakeep.svc.cluster.local:80
-    }
-    localai.schwier.us {
-      reverse_proxy http://localai.localai.svc.cluster.local:80
-    }
-    lumiverse.schwier.us {
-      reverse_proxy http://lumiverse.lumiverse.svc.cluster.local:80
-    }
-    silverbullet.schwier.us {
-      reverse_proxy http://silverbullet.silverbullet.svc.cluster.local:80
-    }
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  namespace: caddy
-  name: caddy-data
-spec:
-  capacity:
-    storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-manual
-  local:
-    path: /data/caddy-data
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - kind-control-plane
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: caddy
-  name: caddy-data
-spec:
-  accessModes: ["ReadWriteOnce"]
-  storageClassName: local-manual
-  volumeName: caddy-data
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  namespace: caddy
-  name: caddy-config
-spec:
-  capacity:
-    storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-manual
-  local:
-    path: /data/caddy-config
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - kind-control-plane
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: caddy
-  name: caddy-config
-spec:
-  accessModes: ["ReadWriteOnce"]
-  storageClassName: local-manual
-  volumeName: caddy-config
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  namespace: caddy
-  name: caddy
+  name: envoy-gateway
   labels:
-    app: caddy
+    name: envoy-gateway
+  annotations:
+    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
 spec:
-  replicas: 1
-  strategy:
-    type: Recreate # Need to kill old Pods before starting new Pods because I am using hostPort.
-  selector:
-    matchLabels:
-      app: caddy
-  template:
-    metadata:
-      labels:
-        app: caddy
+  interval: 4h5m0s
+  targetNamespace: envoy-gateway
+  releaseName: envoy-gateway
+  chart:
+    kind: OCIRepository
     spec:
-      containers:
-        - name: caddy
-          image: caddy:2
-          ports:
-            - name: http
-              containerPort: 10080
-              hostPort: 80 # binds to the kind node hostPort 80
-              protocol: TCP
-            - name: https
-              containerPort: 10443
-              hostPort: 443 # binds to the kind node hostPort 443
-              protocol: TCP
-          volumeMounts:
-            - name: caddy-etc
-              mountPath: /etc/caddy
-              readOnly: true
-            - name: caddy-data
-              mountPath: /data
-            - name: caddy-config
-              mountPath: /config
-      volumes:
-        - name: caddy-etc
-          configMap:
-            name: caddy-etc-v2026-12-16-002
-        - name: caddy-data
-          persistentVolumeClaim:
-            claimName: caddy-data
-        - name: caddy-config
-          persistentVolumeClaim:
-            claimName: caddy-config
+        interval: 4h5m0s
+        url: oci://docker.io/envoyproxy/gateway-helm
+        layerSelector:
+            mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+            operation: copy
+        ref:
+            tag: "v1.10.1"
+```
+
+```yaml @kube
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    source: https://articles.maximemoreillon.com/articles/envoy-hostport/
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP # Don't want a LoadBalance, and NodePort doesn't work with system level ports.
+      envoyDeployment:
+        strategy:
+          type: Recreate # The default RollingUpdate strategy starts the new pod before stopping the old one. On a single node, both pods can’t hold the same hostPort, so the new pod stays Pending and the rollout never completes. Recreate stops the old pod first. The price is a short interruption every time the proxy pod is restarted, such as when the EnvoyProxy is changed or Envoy Gateway is upgraded.
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: envoy
+                      ports:
+                        - name: http-hostport
+                          containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
+                          hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
+                          protocol: TCP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  namespace: envoy-gateway
+  name: envoy-gateway
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: envoy-gateway # Must match EnvoyProxy created above
+    namespace: envoy-gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: envoy-gateway
+  namespace: envoy-gateway
+spec:
+  gatewayClassName: envoy-gateway # Must match GatewayClass created above
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
 ```
 
 ## Kubernetes Networking: Block by Default
@@ -520,7 +449,7 @@ spec:
 
 ## OIDC: Pocket ID
 
-[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen. 
+[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen.
 
 ```yaml @kube
 ---
@@ -530,14 +459,21 @@ metadata:
   name: pocketid
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: pocketid
+  name: pocketid-env-v2026-12-21
+type: Opaque
+stringData:
+  ENCRYPTION_KEY: ${RANDHEX32}
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: pocketid
-  name: pocketid-config-v2026-12-12-001
+  name: pocketid-env-v2026-12-21
 data:
   APP_URL: https://id.schwier.us
-  #INTERNAL_APP_URL: http://pocketid.pocketid.svc.cluster.local
-  ENCRYPTION_KEY: 66d3d071913d6ff5176488eb2245141193f1398a1675bd51c36444b133edee09
   MAXMIND_LICENSE_KEY: ""
   PGID: "1000"
   PUID: "1000"
@@ -652,7 +588,9 @@ spec:
               name: pocketid-cache
           envFrom:
             - configMapRef:
-                name: pocketid-config-v2026-12-12-001
+                name: pocketid-env-v2026-12-21
+            - secretRef:
+                name: pocketid-env-v2026-12-21
           livenessProbe:
             exec:
               command:
@@ -684,7 +622,24 @@ spec:
       targetPort: http
   selector:
     app: pocketid
-
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: pocketid
+  name: pocketid
+spec:
+  hostnames:
+    - id.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: pocketid
+          name: pocketid
+          port: 80
 ```
 
 ## Prometheus & Grafana
@@ -1028,7 +983,7 @@ spec:
 https://github.com/prolix-oc/Lumiverse
 
 
-```yaml @kube
+```yaml -@kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1150,7 +1105,7 @@ A more traditionally Enterprise application would be [LiteLLM](https://docs.lite
 
 > TODO
 
-```yaml @kube
+```yaml -@kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1435,14 +1390,133 @@ TODO: [https://openrouter.ai/](https://openrouter.ai/)
 
 Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
 
-> TODO: https://www.xwiki.org/xwiki/bin/view/Main/WebHome?ref=selfh.st
-> TODO: https://about.gitea.com/
+> TODO: https://www.dokuwiki.org/plugin:oauthgeneric and https://www.dokuwiki.org/plugin:mcp?s[]=mcp
+
+> TODO: https://about.gitea.com/ and https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
+
+## Source Control: [Gitea](https://about.gitea.com/)
+
+
+```yaml -@kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gitea
+  labels:
+    name: gitea
+  annotations:
+    source: https://docs.gitea.com/installation/install-with-docker/
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: gitea
+  name: gitea-env
+data:
+  USER_UID: "1000"
+  USER_GID: "1000"
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: gitea
+  name: gitea-data
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/gitea-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: gitea
+  name: gitea-data
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: local-manual
+  volumeName: gitea-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: gitea
+  name: gitea
+  labels:
+    app: gitea
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gitea
+  template:
+    metadata:
+      namespace: gitea
+      labels:
+        app: gitea
+    spec:
+      containers:
+        - name: gitea
+          image: docker.gitea.com/gitea:28.5.0
+          ports:
+            - name: "http"
+              containerPort: 3000
+              protocol: TCP
+            - name: "ssh"
+              containerPort: 22
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /data
+              name: gitea-data
+          envFrom:
+            - configMapRef:
+                name: gitea-env
+      restartPolicy: Always
+      volumes:
+        - name: gitea-data
+          persistentVolumeClaim:
+            claimName: gitea-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: gitea
+  name: gitea
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+    - name: "ssh"
+      port: 22
+      targetPort: ssh
+  selector:
+    app: gitea
+---
+```
+
 
 ## Bookmarks: Karakeep
 
 [Karakeep](https://karakeep.com/) is a self-hosted cloud bookmark manager. It can also act to snapshot the page bookmarked. It also has an [MCP server](https://docs.karakeep.com/integrations/mcp).
 
-```yaml @kube
+```yaml -@kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1683,54 +1757,13 @@ spec:
 
 ## Notes: TODO
 
+### XWiki
+
+> TODO: https://www.xwiki.org/xwiki/bin/view/documentation/xs/admin/installation/methods/install-xwiki-docker/compose/run-xwiki-postgresql-tomcat/
+
+### SilverBullet failed to do SSO without a useful error message.
+
 I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't work with Pocket ID.
-
-
-
-
-
-## Files: CopyParty
-
-[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
-
-# TODO: Remaining Links I need to organize
-
-
-https://portabase.io/?ref=selfh.st
-
-https://docs.borgui.com/?ref=selfh.st
-
-https://docs.js.wiki/admin/auth/oidc
-
-https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
-
-https://github.com/ArchiveBox/ArchiveBox/wiki/Setting-up-Authentication#saml--oauth2--openid-authentication
-
-https://nodered.org/docs/user-guide/runtime/securing-node-red#oauthopenid-based-authentication
-
-https://github.com/janeczku/calibre-web/wiki/OAuth-Login-with-Github-and-Google#setup
-
-https://coder.com/docs/install/server/kubernetes and https://coder.com/docs/admin/users/oidc-auth
-
-
-https://framagit.org/framasoft/peertube/official-plugins/-/tree/master/peertube-plugin-auth-openid-connect
-
-[https://github.com/punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
-
-[https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md](https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md)
-
-[https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks](https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks)
-
-[https://docs.kasm.com/docs/tutorials/install/kubernetes](https://docs.kasm.com/docs/tutorials/install/kubernetes)
-
-[https://kagent.dev/](https://kagent.dev/)
-
-Rin Chat
-
-Brave & Surfingkeys
-
-[https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/](https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/)
-
 
 
 ```yaml -@kube
@@ -1840,3 +1873,45 @@ spec:
     app: silverbullet
 
 ```
+
+
+## Files: CopyParty
+
+[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
+
+# TODO: Remaining Links I need to organize
+
+
+https://github.com/ArchiveBox/ArchiveBox/wiki/Setting-up-Authentication#saml--oauth2--openid-authentication
+
+https://nodered.org/docs/user-guide/runtime/securing-node-red#oauthopenid-based-authentication
+
+https://github.com/janeczku/calibre-web/wiki/OAuth-Login-with-Github-and-Google#setup
+
+https://coder.com/docs/install/server/kubernetes and https://coder.com/docs/admin/users/oidc-auth
+
+
+https://framagit.org/framasoft/peertube/official-plugins/-/tree/master/peertube-plugin-auth-openid-connect
+
+[https://github.com/punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
+
+[https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md](https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md)
+
+[https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks](https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks)
+
+[https://docs.kasm.com/docs/tutorials/install/kubernetes](https://docs.kasm.com/docs/tutorials/install/kubernetes)
+
+[https://kagent.dev/](https://kagent.dev/)
+
+Rin Chat
+
+Brave & Surfingkeys
+
+[https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/](https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/)
+
+
+
+
+https://portabase.io/?ref=selfh.st
+
+https://docs.borgui.com/?ref=selfh.st
