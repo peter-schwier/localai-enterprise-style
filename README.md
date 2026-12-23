@@ -24,8 +24,21 @@ However, Bazzite is an atomic operating system. And the *correct* way to work wi
 which kind >/dev/null 2>&1 \
 || exec distrobox ephemeral \
   --image ghcr.io/ublue-os/fedora-toolbox:latest \
-  --additional-packages 'docker jq kind kubectl yq' \
+  --additional-packages 'docker kind kubectl yq' \
 || exit 100
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    delete)
+      kind delete cluster
+      shift
+      ;;
+    rm)
+      distrobox-host-exec sudo rm -rf ~/Documents/Kubernetes/*
+      shift
+      ;;
+  esac
+done
 ```
 
 ## Kubernetes: Kind
@@ -66,7 +79,7 @@ The following defines how the `yaml @kube` blocks will be applied to the Kind in
 ```bash @mdsh
 
 mdsh-lang--kube() {
-  kubectl delete -f -
+  >/dev/null 2>&1 kubectl delete -f -
 }
 
 mdsh-lang-kube() {
@@ -97,6 +110,13 @@ mdsh-lang-kube() {
 
     local tmpfile=$(mktemp) && cat > "$tmpfile"
 
+    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+      # No pre-processing possible for a URL. Just pass it onward.
+      cat "$tmpfile" && rm "$tmpfile"
+      return 0
+    fi
+
+
     # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
     # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
     yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
@@ -116,15 +136,20 @@ mdsh-lang-kube() {
       fi
     done
 
-    cat "$tmpfile" && rm "$tmpfile"
+    cat "$tmpfile" && rm "$tmpfile" && return 0 || return $?
   }
 
   apply-kube() {
     local tmpfile=$(mktemp) && cat > "$tmpfile"
 
-    kubectl apply -f "$tmpfile" >/dev/null || exit 108
+    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+      # The contents of "$tmpfile" need to be on the command line, not the filename.
+      tmpfile=$(cat "$tmpfile")
+    fi
+
+    >/dev/null 2>/dev/tty kubectl apply -f "$tmpfile" || exit 108
     # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
-    kubectl get -f "$tmpfile" -o=json || exit 109 
+    kubectl get -f "$tmpfile" -o=json || exit 109
   }
 
   await-resource() {
@@ -139,7 +164,7 @@ mdsh-lang-kube() {
     local NAME=$3
     local CONDITION=$4
 
-    if ! >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
+    if ! >/dev/null 2>&1 kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
       info WAITING ${TYPE}/${NAME} $NAMESPACE
       >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
     fi
@@ -169,9 +194,9 @@ mdsh-lang-kube() {
       elif [ "$TYPE" = "Certificate" ]; then 
         await-resource $TYPE $NAMESPACE $NAME Ready
       elif [ "$TYPE" = "PersistentVolume" ]; then
-        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
         info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
         if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
         docker exec kind-control-plane mkdir -p $PV_PATH && \
@@ -188,10 +213,8 @@ mdsh-lang-kube() {
 
 I'm using [FluxCD](https://fluxcd.io) for declarative helm chart installation.
 
-```shell
-kubectl apply -f https://github.com/fluxcd/flux2/releases/latest/download/install.yaml || exit 110
-printf '%s\n' 'Waiting for FluxCD to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n flux-system deployment/helm-controller || exit 111
+```url @kube
+https://github.com/fluxcd/flux2/releases/latest/download/install.yaml
 ```
 
 ## AMD GPU Scheduling inside Kubernetes
@@ -420,38 +443,6 @@ spec:
             operation: copy
         ref:
             tag: "v1.10.1"
----
-apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata:
-  name: selfsigned
-  namespace: envoy-gateway
-spec:
-  selfSigned: {}
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: local-ca
-  namespace: envoy-gateway
-spec:
-  isCA: true
-  commonName: local-ca
-  secretName: local-ca
-  duration: 8760h
-  issuerRef:
-    name: selfsigned
-    kind: Issuer
-    group: cert-manager.io
----
-apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata:
-  name: local-ca
-  namespace: envoy-gateway
-spec:
-  ca:
-    secretName: local-ca
 ```
 
 ```yaml @kube
@@ -484,10 +475,6 @@ spec:
                           containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
                           hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
                           protocol: TCP
-                        - name: https-hostport
-                          containerPort: 10443
-                          hostPort: 443
-                          protocol: TCP
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -518,18 +505,6 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
-    - name: https
-      protocol: HTTPS
-      hostname: id.schwier.us # https://www.golinuxcloud.com/envoy-gateway-self-signed-certificate/
-      port: 443
-      allowedRoutes:
-        namespaces:
-          from: Same
-      tls:
-        mode: Terminate
-        certificateRefs:
-        - kind: Secret
-          name: edge-tls
 ```
 
 ## Kubernetes Networking: Block by Default
@@ -1072,7 +1047,7 @@ spec:
 https://github.com/prolix-oc/Lumiverse
 
 
-```yaml -@kube
+```yaml @kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1180,6 +1155,24 @@ spec:
       targetPort: http
   selector:
     app: lumiverse
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+spec:
+  hostnames:
+    - lumiverse.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: lumiverse
+          name: lumiverse
+          port: 80
 ```
 
 
@@ -1194,7 +1187,7 @@ A more traditionally Enterprise application would be [LiteLLM](https://docs.lite
 
 > TODO
 
-```yaml -@kube
+```yaml @kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1462,6 +1455,24 @@ spec:
       targetPort: http
   selector:
     app: localai
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: localai
+  name: localai
+spec:
+  hostnames:
+    - localai.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: localai
+          name: localai
+          port: 80
 ```
 
 ## Local Image/Video AI: ComfyUI
@@ -1598,6 +1609,24 @@ spec:
   selector:
     app: gitea
 ---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: gitea
+  name: gitea
+spec:
+  hostnames:
+    - gitea.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: gitea
+          name: gitea
+          port: 80
+---
 ```
 
 
@@ -1605,7 +1634,7 @@ spec:
 
 [Karakeep](https://karakeep.com/) is a self-hosted cloud bookmark manager. It can also act to snapshot the page bookmarked. It also has an [MCP server](https://docs.karakeep.com/integrations/mcp).
 
-```yaml -@kube
+```yaml @kube
 ---
 apiVersion: v1
 kind: Namespace
@@ -1842,6 +1871,24 @@ spec:
       targetPort: http
   selector:
     app: karakeep
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: karakeep
+  name: karakeep
+spec:
+  hostnames:
+    - karakeep.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: karakeep
+          name: karakeep
+          port: 80
 ```
 
 ## Notes: TODO
@@ -1855,7 +1902,7 @@ spec:
 I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't work with Pocket ID.
 
 
-```yaml -@kube
+```yaml @-kube
 # Broken until further notice.
 # 2026-12-16T21:10:08.199390877Z 2026-12-16T21:10:08.199161Z  WARN silverbullet_server::auth::oidc::client: OIDC discovery failed error=Validation error: unexpected issuer URI `https://id.schwier.us` (expected `https://id.schwier.us/`)
 ---
