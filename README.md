@@ -24,7 +24,7 @@ However, Bazzite is an atomic operating system. And the *correct* way to work wi
 which kind >/dev/null 2>&1 \
 || exec distrobox ephemeral \
   --image ghcr.io/ublue-os/fedora-toolbox:latest \
-  --additional-packages 'docker jq kind kubectl' \
+  --additional-packages 'docker jq kind kubectl yq' \
 || exit 100
 ```
 
@@ -45,6 +45,9 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
+  extraMounts:
+    - hostPath: /home/pschwier/Documents/Kubernetes
+      containerPath: /data
   extraPortMappings:
     - # HTTP Host based routing
       containerPort: 80
@@ -56,27 +59,6 @@ nodes:
       hostPort: 443
       listenAddress: "0.0.0.0"
       protocol: tcp
-    - # grafana
-      containerPort: 3000
-      hostPort: 3000
-    - # tempo
-      containerPort: 3200
-      hostPort: 3200
-    - # pyroscope
-      containerPort: 4040
-      hostPort: 4040
-    - # otel-grpc
-      containerPort: 4317
-      hostPort: 4317
-    - # otel-http
-      containerPort: 4318
-      hostPort: 4318
-    - # prometheus
-      containerPort: 9090
-      hostPort: 9090
-  extraMounts:
-    - hostPath: /home/pschwier/Documents/Kubernetes
-      containerPath: /data
 ```
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
@@ -93,19 +75,78 @@ mdsh-lang-kube() {
   # Input: YAML document stream
   # Output: Console messages.
   #
-  # Use the embedded `wait-on-kube` bash function to wait for the immediate and recursive
+  # Use the embedded `await-kube` bash function to wait for the immediate and recursive
   # objects to settle before letting the script continue down the markdown file.
 
   info() {
-    printf '%5s: %7s: %s in %s. %s\n' INFO "$@"
+    printf '%5s: %7s: %s in %s. %s\n' INFO "$@" >/dev/tty
   }
 
   fail() {
-    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@"
+    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@" >/dev/tty
     exit $1
   }
+
+  filter-kube() {
+    # Filter kubernetes YAML config objects to avoid overwriting existing objects that must not change, and apply randomization on creation.
+    #
+    # Input: YAML document stream
+    # Output: YAML document stream
+    #
+    # Iterate over each YAML document in the stream, if a document that should be filtered, then either update with random values, or filter out of the document stream.
+
+    local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+    # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
+    # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
+    yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
+      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+      if [ "$TYPE" = "Secret" ]; then 
+        export TYPE NAMESPACE NAME
+        if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
+          info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
+          yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
+        else
+          info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
+          export RANDHEX32=$(openssl rand -hex 32)
+          export RANDHEX32_2=$(openssl rand -hex 32)
+          export RANDHEX32_3=$(openssl rand -hex 32)
+          yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
+        fi
+      fi
+    done
+
+    cat "$tmpfile" && rm "$tmpfile"
+  }
+
+  apply-kube() {
+    local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+    kubectl apply -f "$tmpfile" >/dev/null || exit 108
+    # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
+    kubectl get -f "$tmpfile" -o=json || exit 109 
+  }
+
+  await-resource() {
+    # Wait for a Kubernetes object.
+    #
+    # Args: TYPE NAMESPACE NAME CONDITION
+    # Input: None
+    # Output: None
+    # Console: Logs
+    local TYPE=$1
+    local NAMESPACE=$2
+    local NAME=$3
+    local CONDITION=$4
+
+    if ! >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
+      info WAITING ${TYPE}/${NAME} $NAMESPACE
+      >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
+    fi
+    info READY ${TYPE}/${NAME} $NAMESPACE
+  }
   
-  wait-on-kube() {
+  await-kube() {
     # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
     # 
     # Input: JSON output from `kubectl -o=json ...`.
@@ -117,19 +158,16 @@ mdsh-lang-kube() {
     # 
     # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
 
-    jq --raw-output '.items? | .[]? |
-      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name)"
-    ' | while read -r TYPE NAMESPACE NAME ; do
+    yq '.items[] | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' | while read -r TYPE NAMESPACE NAME ; do
       if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
       if [ "$TYPE" = "HelmRelease" ]; then 
-        info WAITING ${TYPE}/${NAME} $NAMESPACE
-        >/dev/null kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
-        info READY ${TYPE}/${NAME} $NAMESPACE "Now check the deployments and wait for those."
-        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } | wait-on-kube
+        await-resource $TYPE $NAMESPACE $NAME Ready && \
+        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } \
+        | await-kube
       elif [ "$TYPE" = "Deployment" ]; then 
-        info WAITING ${TYPE}/${NAME} $NAMESPACE
-        >/dev/null kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 104 ${TYPE}/${NAME} $NAMESPACE
-        info READY ${TYPE}/${NAME} $NAMESPACE
+        await-resource $TYPE $NAMESPACE $NAME available
+      elif [ "$TYPE" = "Certificate" ]; then 
+        await-resource $TYPE $NAMESPACE $NAME Ready
       elif [ "$TYPE" = "PersistentVolume" ]; then
         PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
         PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
@@ -142,9 +180,7 @@ mdsh-lang-kube() {
     done
   }
 
-  tmpfile=$(mktemp) && cat > "$tmpfile" || fail 107
-  { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | wait-on-kube || exit $?
-  { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | wait-on-kube || exit $?
+  filter-kube | apply-kube | await-kube || exit $?
 }
 ```
 
@@ -349,7 +385,8 @@ I use [Pangolin](https://app.pangolin.net/) for proxying public internet request
 
 ## Kubernetes Routing: Caddy
 
-I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
+I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). I later tried again and had trouble making it use a self-signed cert. So I will be setting my system up using Caddy and then swap in Envoy Gateway later. For now, I will use Caddy, and the ADMIN api to add the routing dynamically using init containers.
+
 
 ```yaml @kube
 ---
@@ -362,13 +399,13 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: caddy
-  name: caddy-etc-v2026-12-16-002 # Use named versions so that changing the ConfigMap will trigger re-deploying the Deployment. Update the Deployment/caddy .spec.template.spec.volumes[name=caddy-etc].configMap.name when this name changes.
+  name: caddy-etc-v2026-12-22
 data:
   Caddyfile: |
     {
       http_port  10080 # Internal port used by the pod for kubernetes pod networking
       https_port 10443 # Internal port used by the pod for kubernetes pod networking
-      admin off # All configuration happens via the Caddyfile and restarting the server
+      admin 0.0.0.0:10000
       persist_config off # Don't try to write the Caddyfile because the volume mount is read-only
       email peter@schwier.us
       local_certs # Don't bother using public ACME CA yet. Comment this out when ready to put on the public internet.
@@ -379,18 +416,6 @@ data:
     }
     id.schwier.us {
       reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
-    }
-    karakeep.schwier.us {
-      reverse_proxy http://karakeep.karakeep.svc.cluster.local:80
-    }
-    localai.schwier.us {
-      reverse_proxy http://localai.localai.svc.cluster.local:80
-    }
-    lumiverse.schwier.us {
-      reverse_proxy http://lumiverse.lumiverse.svc.cluster.local:80
-    }
-    silverbullet.schwier.us {
-      reverse_proxy http://silverbullet.silverbullet.svc.cluster.local:80
     }
 ---
 apiVersion: v1
@@ -514,13 +539,157 @@ spec:
             claimName: caddy-config
 ```
 
+```yaml @-kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: envoy-gateway
+  labels:
+    name: envoy-gateway
+  annotations:
+    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
+spec:
+  interval: 4h5m0s
+  targetNamespace: envoy-gateway
+  releaseName: envoy-gateway
+  chart:
+    kind: OCIRepository
+    spec:
+        interval: 4h5m0s
+        url: oci://docker.io/envoyproxy/gateway-helm
+        layerSelector:
+            mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+            operation: copy
+        ref:
+            tag: "v1.10.1"
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned
+  namespace: envoy-gateway
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: local-ca
+  namespace: envoy-gateway
+spec:
+  isCA: true
+  commonName: local-ca
+  secretName: local-ca
+  duration: 8760h
+  issuerRef:
+    name: selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: local-ca
+  namespace: envoy-gateway
+spec:
+  ca:
+    secretName: local-ca
+```
+
+```yaml @kube
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    source: https://articles.maximemoreillon.com/articles/envoy-hostport/
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP # Don't want a LoadBalance, and NodePort doesn't work with system level ports.
+      envoyDeployment:
+        strategy:
+          type: Recreate # The default RollingUpdate strategy starts the new pod before stopping the old one. On a single node, both pods can’t hold the same hostPort, so the new pod stays Pending and the rollout never completes. Recreate stops the old pod first. The price is a short interruption every time the proxy pod is restarted, such as when the EnvoyProxy is changed or Envoy Gateway is upgraded.
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: envoy
+                      ports:
+                        - name: http-hostport
+                          containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
+                          hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
+                          protocol: TCP
+                        - name: https-hostport
+                          containerPort: 10443
+                          hostPort: 443
+                          protocol: TCP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  namespace: envoy-gateway
+  name: envoy-gateway
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: envoy-gateway # Must match EnvoyProxy created above
+    namespace: envoy-gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    cert-manager.io/issuer: local-ca
+spec:
+  gatewayClassName: envoy-gateway # Must match GatewayClass created above
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: https
+      protocol: HTTPS
+      hostname: id.schwier.us # https://www.golinuxcloud.com/envoy-gateway-self-signed-certificate/
+      port: 443
+      allowedRoutes:
+        namespaces:
+          from: Same
+      tls:
+        mode: Terminate
+        certificateRefs:
+        - kind: Secret
+          name: edge-tls
+```
+
 ## Kubernetes Networking: Block by Default
 
 > TODO: Block all network access between kubernetes pods by default.
 
 ## OIDC: Pocket ID
 
-[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen. 
+[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen.
 
 ```yaml @kube
 ---
@@ -530,14 +699,21 @@ metadata:
   name: pocketid
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: pocketid
+  name: pocketid-env-v2026-12-21
+type: Opaque
+stringData:
+  ENCRYPTION_KEY: ${RANDHEX32}
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: pocketid
-  name: pocketid-config-v2026-12-12-001
+  name: pocketid-env-v2026-12-21
 data:
   APP_URL: https://id.schwier.us
-  #INTERNAL_APP_URL: http://pocketid.pocketid.svc.cluster.local
-  ENCRYPTION_KEY: 66d3d071913d6ff5176488eb2245141193f1398a1675bd51c36444b133edee09
   MAXMIND_LICENSE_KEY: ""
   PGID: "1000"
   PUID: "1000"
@@ -652,7 +828,9 @@ spec:
               name: pocketid-cache
           envFrom:
             - configMapRef:
-                name: pocketid-config-v2026-12-12-001
+                name: pocketid-env-v2026-12-21
+            - secretRef:
+                name: pocketid-env-v2026-12-21
           livenessProbe:
             exec:
               command:
@@ -1435,8 +1613,127 @@ TODO: [https://openrouter.ai/](https://openrouter.ai/)
 
 Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
 
-> TODO: https://www.xwiki.org/xwiki/bin/view/Main/WebHome?ref=selfh.st
-> TODO: https://about.gitea.com/
+> TODO: https://www.dokuwiki.org/plugin:oauthgeneric and https://www.dokuwiki.org/plugin:mcp?s[]=mcp
+
+> TODO: https://about.gitea.com/ and https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
+
+## Source Control: [Gitea](https://about.gitea.com/)
+
+
+```yaml -@kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gitea
+  labels:
+    name: gitea
+  annotations:
+    source: https://docs.gitea.com/installation/install-with-docker/
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: gitea
+  name: gitea-env
+data:
+  USER_UID: "1000"
+  USER_GID: "1000"
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: gitea
+  name: gitea-data
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/gitea-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: gitea
+  name: gitea-data
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: local-manual
+  volumeName: gitea-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: gitea
+  name: gitea
+  labels:
+    app: gitea
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gitea
+  template:
+    metadata:
+      namespace: gitea
+      labels:
+        app: gitea
+    spec:
+      containers:
+        - name: gitea
+          image: docker.gitea.com/gitea:28.5.0
+          ports:
+            - name: "http"
+              containerPort: 3000
+              protocol: TCP
+            - name: "ssh"
+              containerPort: 22
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /data
+              name: gitea-data
+          envFrom:
+            - configMapRef:
+                name: gitea-env
+      restartPolicy: Always
+      volumes:
+        - name: gitea-data
+          persistentVolumeClaim:
+            claimName: gitea-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: gitea
+  name: gitea
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+    - name: "ssh"
+      port: 22
+      targetPort: ssh
+  selector:
+    app: gitea
+---
+```
+
 
 ## Bookmarks: Karakeep
 
@@ -1683,57 +1980,16 @@ spec:
 
 ## Notes: TODO
 
+### XWiki
+
+> TODO: https://www.xwiki.org/xwiki/bin/view/documentation/xs/admin/installation/methods/install-xwiki-docker/compose/run-xwiki-postgresql-tomcat/
+
+### SilverBullet failed to do SSO without a useful error message.
+
 I tried to use [SilverBullet](https://silverbullet.md), however the SSO didn't work with Pocket ID.
 
 
-
-
-
-## Files: CopyParty
-
-[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
-
-# TODO: Remaining Links I need to organize
-
-
-https://portabase.io/?ref=selfh.st
-
-https://docs.borgui.com/?ref=selfh.st
-
-https://docs.js.wiki/admin/auth/oidc
-
-https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
-
-https://github.com/ArchiveBox/ArchiveBox/wiki/Setting-up-Authentication#saml--oauth2--openid-authentication
-
-https://nodered.org/docs/user-guide/runtime/securing-node-red#oauthopenid-based-authentication
-
-https://github.com/janeczku/calibre-web/wiki/OAuth-Login-with-Github-and-Google#setup
-
-https://coder.com/docs/install/server/kubernetes and https://coder.com/docs/admin/users/oidc-auth
-
-
-https://framagit.org/framasoft/peertube/official-plugins/-/tree/master/peertube-plugin-auth-openid-connect
-
-[https://github.com/punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
-
-[https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md](https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md)
-
-[https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks](https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks)
-
-[https://docs.kasm.com/docs/tutorials/install/kubernetes](https://docs.kasm.com/docs/tutorials/install/kubernetes)
-
-[https://kagent.dev/](https://kagent.dev/)
-
-Rin Chat
-
-Brave & Surfingkeys
-
-[https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/](https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/)
-
-
-
-```yaml -@kube
+```yaml @-kube
 # Broken until further notice.
 # 2026-12-16T21:10:08.199390877Z 2026-12-16T21:10:08.199161Z  WARN silverbullet_server::auth::oidc::client: OIDC discovery failed error=Validation error: unexpected issuer URI `https://id.schwier.us` (expected `https://id.schwier.us/`)
 ---
@@ -1840,3 +2096,45 @@ spec:
     app: silverbullet
 
 ```
+
+
+## Files: CopyParty
+
+[https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik](https://github.com/9001/copyparty/tree/hovudstraum/docs/examples/docker/idp-authelia-traefik)
+
+# TODO: Remaining Links I need to organize
+
+
+https://github.com/ArchiveBox/ArchiveBox/wiki/Setting-up-Authentication#saml--oauth2--openid-authentication
+
+https://nodered.org/docs/user-guide/runtime/securing-node-red#oauthopenid-based-authentication
+
+https://github.com/janeczku/calibre-web/wiki/OAuth-Login-with-Github-and-Google#setup
+
+https://coder.com/docs/install/server/kubernetes and https://coder.com/docs/admin/users/oidc-auth
+
+
+https://framagit.org/framasoft/peertube/official-plugins/-/tree/master/peertube-plugin-auth-openid-connect
+
+[https://github.com/punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
+
+[https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md](https://github.com/awesome-selfhosted/awesome-selfhosted/blob/master/README.md)
+
+[https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks](https://chatbrat.ai/bratlog/ultimate-ai-roleplay-setup-guide-memory-lorebooks)
+
+[https://docs.kasm.com/docs/tutorials/install/kubernetes](https://docs.kasm.com/docs/tutorials/install/kubernetes)
+
+[https://kagent.dev/](https://kagent.dev/)
+
+Rin Chat
+
+Brave & Surfingkeys
+
+[https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/](https://ryanwelch.co.uk/blog/split-dns-with-coredns-and-etcd/)
+
+
+
+
+https://portabase.io/?ref=selfh.st
+
+https://docs.borgui.com/?ref=selfh.st
