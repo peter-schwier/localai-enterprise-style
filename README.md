@@ -117,11 +117,11 @@ mdsh-lang-kube() {
     fi
 
 
-    # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
-    # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
     yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
       if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
       if [ "$TYPE" = "Secret" ]; then 
+        # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
+        # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
         export TYPE NAMESPACE NAME
         if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
           info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
@@ -133,6 +133,14 @@ mdsh-lang-kube() {
           export RANDHEX32_3=$(openssl rand -hex 32)
           yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
         fi
+      elif [ "$TYPE" = "PersistentVolume" ]; then
+        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
+        if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
+        docker exec kind-control-plane mkdir -p $PV_PATH && \
+        docker exec kind-control-plane chown --recursive ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
       fi
     done
 
@@ -193,14 +201,6 @@ mdsh-lang-kube() {
         await-resource $TYPE $NAMESPACE $NAME available
       elif [ "$TYPE" = "Certificate" ]; then 
         await-resource $TYPE $NAMESPACE $NAME Ready
-      elif [ "$TYPE" = "PersistentVolume" ]; then
-        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
-        if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
-        docker exec kind-control-plane mkdir -p $PV_PATH && \
-        docker exec kind-control-plane chown ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
       fi
     done
   }
@@ -513,7 +513,7 @@ spec:
 
 ## OIDC: Pocket ID
 
-[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen.
+[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen. However, there is a broken interaction between PocketID with a version higher than v2.18.0 and Proton Pass (as of 2026-12-23) in that PocketID will offer a cryptographic method that Proton Pass *accepts* but doesn't *generate*. The workaround is to deploy version v2.18.0 and set the PersistantVolume with `{"metadata":{"annotations":{"uid":"1000","gid":"1000"}}}`, boot the application, create a PassKey, then deploy version v3 and set the PersistantVolume with `{"metadata":{"annotations":{"uid":"65532","gid":"65532"}}}`.
 
 ```yaml @kube
 ---
@@ -535,12 +535,10 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: pocketid
-  name: pocketid-env-v2026-12-21
+  name: pocketid-env-v2026-12-23a
 data:
   APP_URL: https://id.schwier.us
   MAXMIND_LICENSE_KEY: ""
-  PGID: "1000"
-  PUID: "1000"
   TRUST_PROXY: "false"
   PORT: "10080"
 ---
@@ -550,8 +548,8 @@ metadata:
   namespace: pocketid
   name: pocketid-data
   annotations:
-    uid: "1000"
-    gid: "1000"
+    uid: "65532"
+    gid: "65532"
 spec:
   capacity:
     storage: 50Gi
@@ -588,8 +586,8 @@ metadata:
   namespace: pocketid
   name: pocketid-cache
   annotations:
-    uid: "1000"
-    gid: "1000"
+    uid: "65532"
+    gid: "65532"
 spec:
   capacity:
     storage: 50Gi
@@ -640,7 +638,7 @@ spec:
     spec:
       containers:
         - name: pocketid
-          image: pocketid/pocket-id:v2.18.0 # https://github.com/pocket-id/pocket-id/issues/1918
+          image: pocketid/pocket-id:v3
           ports:
             - name: "http"
               containerPort: 10080
@@ -652,7 +650,7 @@ spec:
               name: pocketid-cache
           envFrom:
             - configMapRef:
-                name: pocketid-env-v2026-12-21
+                name: pocketid-env-v2026-12-23a
             - secretRef:
                 name: pocketid-env-v2026-12-21
           livenessProbe:
