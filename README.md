@@ -26,6 +26,19 @@ which kind >/dev/null 2>&1 \
   --image ghcr.io/ublue-os/fedora-toolbox:latest \
   --additional-packages 'docker jq kind kubectl yq' \
 || exit 100
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    delete)
+      kind delete cluster
+      shift
+      ;;
+    rm)
+      distrobox-host-exec sudo rm -rf ~/Documents/Kubernetes/*
+      shift
+      ;;
+  esac
+done
 ```
 
 ## Kubernetes: Kind
@@ -66,7 +79,7 @@ The following defines how the `yaml @kube` blocks will be applied to the Kind in
 ```bash @mdsh
 
 mdsh-lang--kube() {
-  kubectl delete -f -
+  >/dev/null 2>&1 kubectl delete -f -
 }
 
 mdsh-lang-kube() {
@@ -97,6 +110,13 @@ mdsh-lang-kube() {
 
     local tmpfile=$(mktemp) && cat > "$tmpfile"
 
+    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+      # No pre-processing possible for a URL. Just pass it onward.
+      cat "$tmpfile" && rm "$tmpfile"
+      return 0
+    fi
+
+
     # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
     # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
     yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
@@ -116,15 +136,20 @@ mdsh-lang-kube() {
       fi
     done
 
-    cat "$tmpfile" && rm "$tmpfile"
+    cat "$tmpfile" && rm "$tmpfile" && return 0 || return $?
   }
 
   apply-kube() {
     local tmpfile=$(mktemp) && cat > "$tmpfile"
 
-    kubectl apply -f "$tmpfile" >/dev/null || exit 108
+    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+      # The contents of "$tmpfile" need to be on the command line, not the filename.
+      tmpfile=$(cat "$tmpfile")
+    fi
+
+    >/dev/null 2>/dev/tty kubectl apply -f "$tmpfile" || exit 108
     # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
-    kubectl get -f "$tmpfile" -o=json || exit 109 
+    kubectl get -f "$tmpfile" -o=json || exit 109
   }
 
   await-resource() {
@@ -139,7 +164,7 @@ mdsh-lang-kube() {
     local NAME=$3
     local CONDITION=$4
 
-    if ! >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
+    if ! >/dev/null 2>&1 kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
       info WAITING ${TYPE}/${NAME} $NAMESPACE
       >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
     fi
@@ -169,9 +194,9 @@ mdsh-lang-kube() {
       elif [ "$TYPE" = "Certificate" ]; then 
         await-resource $TYPE $NAMESPACE $NAME Ready
       elif [ "$TYPE" = "PersistentVolume" ]; then
-        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
         info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
         if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
         docker exec kind-control-plane mkdir -p $PV_PATH && \
@@ -188,10 +213,8 @@ mdsh-lang-kube() {
 
 I'm using [FluxCD](https://fluxcd.io) for declarative helm chart installation.
 
-```shell
-kubectl apply -f https://github.com/fluxcd/flux2/releases/latest/download/install.yaml || exit 110
-printf '%s\n' 'Waiting for FluxCD to finish starting.'
-kubectl wait --for=condition=available --timeout=120s -n flux-system deployment/helm-controller || exit 111
+```url @kube
+https://github.com/fluxcd/flux2/releases/latest/download/install.yaml
 ```
 
 ## AMD GPU Scheduling inside Kubernetes
@@ -385,7 +408,7 @@ I use [Pangolin](https://app.pangolin.net/) for proxying public internet request
 
 ## Kubernetes Routing: Caddy
 
-I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). I later tried again and had trouble making it use a self-signed cert. So I will be setting my system up using Caddy and then swap in Envoy Gateway later. For now, I will use Caddy, and the ADMIN api to add the routing dynamically using init containers.
+I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). I later tried again and had trouble making it use a self-signed cert. So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
 
 
 ```yaml @kube
@@ -405,7 +428,7 @@ data:
     {
       http_port  10080 # Internal port used by the pod for kubernetes pod networking
       https_port 10443 # Internal port used by the pod for kubernetes pod networking
-      admin 0.0.0.0:10000
+      admin off
       persist_config off # Don't try to write the Caddyfile because the volume mount is read-only
       email peter@schwier.us
       local_certs # Don't bother using public ACME CA yet. Comment this out when ready to put on the public internet.
@@ -530,7 +553,7 @@ spec:
       volumes:
         - name: caddy-etc
           configMap:
-            name: caddy-etc-v2026-12-16-002
+            name: caddy-etc-v2026-12-22
         - name: caddy-data
           persistentVolumeClaim:
             claimName: caddy-data
@@ -605,7 +628,7 @@ spec:
     secretName: local-ca
 ```
 
-```yaml @kube
+```yaml @-kube
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
