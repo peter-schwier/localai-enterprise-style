@@ -1036,140 +1036,9 @@ spec:
 
 # AI/LLM Stack
 
-## Chat Interface: Lumiverse
+## Cloud AI: Open Router
 
-> TODO: https://github.com/prolix-oc/Lumiverse
-
-
-```yaml @kube
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: lumiverse
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  namespace: lumiverse
-  name: lumiverse-env-v2026-12-16-004
-data:
-  OWNER_USERNAME: admin
-  OWNER_PASSWORD: 7ae11fd0b56232ece6f6ebcc83727c1b20e2853455c6a8f5e7c5026f070f20e9
-  PORT: "10080"
-  TRUST_ANY_ORIGIN: "true"
-  TRUSTED_ORIGINS: https://lumiverse.schwier.us
-  DATA_DIR: /app/data
-  AUTH_BASE_URL: https://lumiverse.schwier.us
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  namespace: lumiverse
-  name: lumiverse-data
-  annotations:
-    uig: "1000"
-    gid: "1000"
-spec:
-  capacity:
-    storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-manual
-  local:
-    path: /data/lumiverse-data
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - kind-control-plane
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: lumiverse
-  name: lumiverse-data
-spec:
-  accessModes: ["ReadWriteOnce"]
-  storageClassName: local-manual
-  volumeName: lumiverse-data
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  namespace: lumiverse
-  name: lumiverse
-  labels:
-    app: lumiverse
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: lumiverse
-  template:
-    metadata:
-      labels:
-        app: lumiverse
-    spec:
-      containers:
-        - name: lumiverse
-          image: ghcr.io/prolix-oc/lumiverse@sha256:fa19b097a0293fe11fd9b07cc756f18e03352c50d6bc256c1ff9c8c2018ee6ff # No tagged versions. So I had to use the hash for what was latest on 2026-12-16.
-          imagePullPolicy: Always
-          ports:
-            - name: http
-              containerPort: 10080
-              protocol: TCP
-          envFrom:
-            - configMapRef:
-                name: lumiverse-env-v2026-12-16-004
-          volumeMounts:
-            - name: lumiverse-data
-              mountPath: /app/data
-      volumes:
-        - name: lumiverse-data
-          persistentVolumeClaim:
-            claimName: lumiverse-data
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  namespace: lumiverse
-  name: lumiverse
-spec:
-  ports:
-    - name: "http"
-      port: 80
-      targetPort: http
-  selector:
-    app: lumiverse
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  namespace: lumiverse
-  name: lumiverse
-spec:
-  hostnames:
-    - lumiverse.schwier.us
-  parentRefs:
-    - name: envoy-gateway
-      namespace: envoy-gateway
-  rules:
-    - backendRefs:
-        - kind: Service
-          namespace: lumiverse
-          name: lumiverse
-          port: 80
-```
-
-
+[openrouter](https://openrouter.ai/) gives you access to a large collection of [free AI models](https://openrouter.ai/models?variant=free) , and if you use the model named `openrouter/free` you actually get automatically routed to a free model instead of having to configure each one individually.
 
 ## Local AI: LocalAI
 
@@ -1463,11 +1332,138 @@ spec:
           port: 80
 ```
 
-## Local Image/Video AI: ComfyUI
+## Chat Interface: Lumiverse
 
-## Cloud AI: Open Router
+> TODO: https://github.com/prolix-oc/Lumiverse
 
-TODO: [https://openrouter.ai/](https://openrouter.ai/)
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lumiverse
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: lumiverse
+  name: lumiverse-env-v2026-12-16-004
+data:
+  OWNER_USERNAME: admin
+  OWNER_PASSWORD: 7ae11fd0b56232ece6f6ebcc83727c1b20e2853455c6a8f5e7c5026f070f20e9
+  PORT: "10080"
+  TRUST_ANY_ORIGIN: "true"
+  TRUSTED_ORIGINS: https://lumiverse.schwier.us
+  DATA_DIR: /app/data
+  AUTH_BASE_URL: https://lumiverse.schwier.us
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: lumiverse
+  name: lumiverse-data
+  annotations:
+    uig: "1000"
+    gid: "1000"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/lumiverse-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: lumiverse
+  name: lumiverse-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: lumiverse-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+  labels:
+    app: lumiverse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lumiverse
+  template:
+    metadata:
+      labels:
+        app: lumiverse
+    spec:
+      containers:
+        - name: lumiverse
+          image: ghcr.io/prolix-oc/lumiverse@sha256:fa19b097a0293fe11fd9b07cc756f18e03352c50d6bc256c1ff9c8c2018ee6ff # No tagged versions. So I had to use the hash for what was latest on 2026-12-16.
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 10080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: lumiverse-env-v2026-12-16-004
+          volumeMounts:
+            - name: lumiverse-data
+              mountPath: /app/data
+      volumes:
+        - name: lumiverse-data
+          persistentVolumeClaim:
+            claimName: lumiverse-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+  selector:
+    app: lumiverse
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+spec:
+  hostnames:
+    - lumiverse.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: lumiverse
+          name: lumiverse
+          port: 80
+```
 
 ## TODO: Paperclip
 
