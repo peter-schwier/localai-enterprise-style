@@ -54,6 +54,11 @@ nodes:
       hostPort: 80
       listenAddress: "0.0.0.0"
       protocol: tcp
+    - # HTTPS Host based routing
+      containerPort: 443
+      hostPort: 443
+      listenAddress: "0.0.0.0"
+      protocol: tcp
 ```
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
@@ -113,6 +118,33 @@ mdsh-lang-kube() {
 
     cat "$tmpfile" && rm "$tmpfile"
   }
+
+  apply-kube() {
+    local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+    kubectl apply -f "$tmpfile" >/dev/null || exit 108
+    # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
+    kubectl get -f "$tmpfile" -o=json || exit 109 
+  }
+
+  await-resource() {
+    # Wait for a Kubernetes object.
+    #
+    # Args: TYPE NAMESPACE NAME CONDITION
+    # Input: None
+    # Output: None
+    # Console: Logs
+    local TYPE=$1
+    local NAMESPACE=$2
+    local NAME=$3
+    local CONDITION=$4
+
+    if ! >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
+      info WAITING ${TYPE}/${NAME} $NAMESPACE
+      >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
+    fi
+    info READY ${TYPE}/${NAME} $NAMESPACE
+  }
   
   await-kube() {
     # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
@@ -126,19 +158,16 @@ mdsh-lang-kube() {
     # 
     # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
 
-    jq --raw-output '.items? | .[]? |
-      "\(.kind) \(.metadata.namespace // "default") \(.metadata.name)"
-    ' | while read -r TYPE NAMESPACE NAME ; do
+    yq '.items[] | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' | while read -r TYPE NAMESPACE NAME ; do
       if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
       if [ "$TYPE" = "HelmRelease" ]; then 
-        info WAITING ${TYPE}/${NAME} $NAMESPACE
-        >/dev/null kubectl wait --for=condition=Ready --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
-        info READY ${TYPE}/${NAME} $NAMESPACE "Now check the deployments and wait for those."
-        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } | await-kube
+        await-resource $TYPE $NAMESPACE $NAME Ready && \
+        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } \
+        | await-kube
       elif [ "$TYPE" = "Deployment" ]; then 
-        info WAITING ${TYPE}/${NAME} $NAMESPACE
-        >/dev/null kubectl wait --for=condition=available --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 104 ${TYPE}/${NAME} $NAMESPACE
-        info READY ${TYPE}/${NAME} $NAMESPACE
+        await-resource $TYPE $NAMESPACE $NAME available
+      elif [ "$TYPE" = "Certificate" ]; then 
+        await-resource $TYPE $NAMESPACE $NAME Ready
       elif [ "$TYPE" = "PersistentVolume" ]; then
         PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
         PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | jq --raw-output '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
@@ -151,12 +180,7 @@ mdsh-lang-kube() {
     done
   }
 
-  tmpfile=$(mktemp) && filter-kube > "$tmpfile" || fail 107
-
-  # First apply the kube yaml file.
-  { kubectl apply -f "$tmpfile" -o=json || exit 108 ; } | await-kube || exit $?
-  # Then get the resources and wait in case this is a re-apply, when they already exist.
-  { kubectl get -f "$tmpfile" -o=json || exit 109 ; } | await-kube || exit $?
+  filter-kube | apply-kube | await-kube || exit $?
 }
 ```
 
@@ -396,6 +420,38 @@ spec:
             operation: copy
         ref:
             tag: "v1.10.1"
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned
+  namespace: envoy-gateway
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: local-ca
+  namespace: envoy-gateway
+spec:
+  isCA: true
+  commonName: local-ca
+  secretName: local-ca
+  duration: 8760h
+  issuerRef:
+    name: selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: local-ca
+  namespace: envoy-gateway
+spec:
+  ca:
+    secretName: local-ca
 ```
 
 ```yaml @kube
@@ -428,6 +484,10 @@ spec:
                           containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
                           hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
                           protocol: TCP
+                        - name: https-hostport
+                          containerPort: 10443
+                          hostPort: 443
+                          protocol: TCP
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -447,6 +507,8 @@ kind: Gateway
 metadata:
   name: envoy-gateway
   namespace: envoy-gateway
+  annotations:
+    cert-manager.io/issuer: local-ca
 spec:
   gatewayClassName: envoy-gateway # Must match GatewayClass created above
   listeners:
@@ -456,6 +518,18 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
+    - name: https
+      protocol: HTTPS
+      hostname: id.schwier.us # https://www.golinuxcloud.com/envoy-gateway-self-signed-certificate/
+      port: 443
+      allowedRoutes:
+        namespaces:
+          from: Same
+      tls:
+        mode: Terminate
+        certificateRefs:
+        - kind: Secret
+          name: edge-tls
 ```
 
 ## Kubernetes Networking: Block by Default
