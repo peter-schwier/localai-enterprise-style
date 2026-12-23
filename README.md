@@ -76,7 +76,124 @@ nodes:
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
 
-```bash @mdsh
+```shell
+
+info() {
+  printf '%5s: %7s: %s in %s. %s\n' INFO "$@" >/dev/tty
+}
+
+fail() {
+  printf '%5s: %7s: %s in %s. %s\n' ERROR "$@" >/dev/tty
+  exit $1
+}
+
+filter-kube() {
+  # Filter kubernetes YAML config objects to avoid overwriting existing objects that must not change, and apply randomization on creation.
+  #
+  # Input: YAML document stream
+  # Output: YAML document stream
+  #
+  # Iterate over each YAML document in the stream, if a document that should be filtered, then either update with random values, or filter out of the document stream.
+
+  local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+  if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+    # No pre-processing possible for a URL. Just pass it onward.
+    cat "$tmpfile" && rm "$tmpfile"
+    return 0
+  fi
+
+
+  yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
+    if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+    if [ "$TYPE" = "Secret" ]; then 
+      # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
+      # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
+      export TYPE NAMESPACE NAME
+      if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
+        info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
+        yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
+      else
+        info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
+        export RANDHEX32=$(openssl rand -hex 32)
+        export RANDHEX32_2=$(openssl rand -hex 32)
+        export RANDHEX32_3=$(openssl rand -hex 32)
+        yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
+      fi
+    elif [ "$TYPE" = "PersistentVolume" ]; then
+      PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
+      if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
+      docker exec kind-control-plane mkdir -p $PV_PATH && \
+      docker exec kind-control-plane chown --recursive ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
+    fi
+  done
+
+  cat "$tmpfile" && rm "$tmpfile" && return 0 || return $?
+}
+
+apply-kube() {
+  local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+  if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+    # The contents of "$tmpfile" need to be on the command line, not the filename.
+    tmpfile=$(cat "$tmpfile")
+  fi
+
+  >/dev/null 2>/dev/tty kubectl apply -f "$tmpfile" || exit 108
+  # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
+  kubectl get -f "$tmpfile" -o=json || exit 109
+}
+
+await-resource() {
+  # Wait for a Kubernetes object.
+  #
+  # Args: TYPE NAMESPACE NAME CONDITION
+  # Input: None
+  # Output: None
+  # Console: Logs
+  local TYPE=$1
+  local NAMESPACE=$2
+  local NAME=$3
+  local CONDITION=$4
+
+  if ! >/dev/null 2>&1 kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
+    info WAITING ${TYPE}/${NAME} $NAMESPACE
+    >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
+  fi
+  info READY ${TYPE}/${NAME} $NAMESPACE
+}
+
+await-kube() {
+  # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
+  # 
+  # Input: JSON output from `kubectl -o=json ...`.
+  # Output: Console messages.
+  # 
+  # This function will iterate over the objects in the JSON output, and wait for the settled
+  # state for each of the objects. If the object is one that deploys other objects, like 
+  # HelmRelease, then also introspect for those related objects and wait for those as well.
+  # 
+  # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
+
+  yq '.items[] | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' | while read -r TYPE NAMESPACE NAME ; do
+    if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+    if [ "$TYPE" = "HelmRelease" ]; then 
+      await-resource $TYPE $NAMESPACE $NAME Ready && \
+      { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } \
+      | await-kube
+    elif [ "$TYPE" = "Deployment" ]; then 
+      await-resource $TYPE $NAMESPACE $NAME available
+    elif [ "$TYPE" = "Certificate" ]; then 
+      await-resource $TYPE $NAMESPACE $NAME Ready
+    fi
+  done
+}
+```
+
+```shell @mdsh
 
 mdsh-lang--kube() {
   >/dev/null 2>&1 kubectl delete -f -
@@ -88,122 +205,6 @@ mdsh-lang-kube() {
   # Input: YAML document stream
   # Output: Console messages.
   #
-  # Use the embedded `await-kube` bash function to wait for the immediate and recursive
-  # objects to settle before letting the script continue down the markdown file.
-
-  info() {
-    printf '%5s: %7s: %s in %s. %s\n' INFO "$@" >/dev/tty
-  }
-
-  fail() {
-    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@" >/dev/tty
-    exit $1
-  }
-
-  filter-kube() {
-    # Filter kubernetes YAML config objects to avoid overwriting existing objects that must not change, and apply randomization on creation.
-    #
-    # Input: YAML document stream
-    # Output: YAML document stream
-    #
-    # Iterate over each YAML document in the stream, if a document that should be filtered, then either update with random values, or filter out of the document stream.
-
-    local tmpfile=$(mktemp) && cat > "$tmpfile"
-
-    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
-      # No pre-processing possible for a URL. Just pass it onward.
-      cat "$tmpfile" && rm "$tmpfile"
-      return 0
-    fi
-
-
-    yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
-      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
-      if [ "$TYPE" = "Secret" ]; then 
-        # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
-        # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
-        export TYPE NAMESPACE NAME
-        if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
-          info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
-          yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
-        else
-          info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
-          export RANDHEX32=$(openssl rand -hex 32)
-          export RANDHEX32_2=$(openssl rand -hex 32)
-          export RANDHEX32_3=$(openssl rand -hex 32)
-          yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
-        fi
-      elif [ "$TYPE" = "PersistentVolume" ]; then
-        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
-        if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
-        docker exec kind-control-plane mkdir -p $PV_PATH && \
-        docker exec kind-control-plane chown --recursive ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
-      fi
-    done
-
-    cat "$tmpfile" && rm "$tmpfile" && return 0 || return $?
-  }
-
-  apply-kube() {
-    local tmpfile=$(mktemp) && cat > "$tmpfile"
-
-    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
-      # The contents of "$tmpfile" need to be on the command line, not the filename.
-      tmpfile=$(cat "$tmpfile")
-    fi
-
-    >/dev/null 2>/dev/tty kubectl apply -f "$tmpfile" || exit 108
-    # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
-    kubectl get -f "$tmpfile" -o=json || exit 109
-  }
-
-  await-resource() {
-    # Wait for a Kubernetes object.
-    #
-    # Args: TYPE NAMESPACE NAME CONDITION
-    # Input: None
-    # Output: None
-    # Console: Logs
-    local TYPE=$1
-    local NAMESPACE=$2
-    local NAME=$3
-    local CONDITION=$4
-
-    if ! >/dev/null 2>&1 kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
-      info WAITING ${TYPE}/${NAME} $NAMESPACE
-      >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
-    fi
-    info READY ${TYPE}/${NAME} $NAMESPACE
-  }
-  
-  await-kube() {
-    # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
-    # 
-    # Input: JSON output from `kubectl -o=json ...`.
-    # Output: Console messages.
-    # 
-    # This function will iterate over the objects in the JSON output, and wait for the settled
-    # state for each of the objects. If the object is one that deploys other objects, like 
-    # HelmRelease, then also introspect for those related objects and wait for those as well.
-    # 
-    # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
-
-    yq '.items[] | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' | while read -r TYPE NAMESPACE NAME ; do
-      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
-      if [ "$TYPE" = "HelmRelease" ]; then 
-        await-resource $TYPE $NAMESPACE $NAME Ready && \
-        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } \
-        | await-kube
-      elif [ "$TYPE" = "Deployment" ]; then 
-        await-resource $TYPE $NAMESPACE $NAME available
-      elif [ "$TYPE" = "Certificate" ]; then 
-        await-resource $TYPE $NAMESPACE $NAME Ready
-      fi
-    done
-  }
 
   filter-kube | apply-kube | await-kube || exit $?
 }
@@ -406,9 +407,9 @@ fi
 
 I use [Pangolin](https://app.pangolin.net/) for proxying public internet requests into my home network. That means that I can use addresses like https://*.schwier.us/ and they will be proxied to my home computer, then connect to https://127.0.0.1:443/ with a Hosts header so it routes correctly.  This costs me under $10/month for a single user team so I can setup wildcard routing into my homelab.
 
-## Kubernetes Routing: [Envoy Gateway](https://gateway.envoyproxy.io/)
+## Kubernetes Routing: Envoy Gateway
 
-I currently have it working using HTTP port 80 and Host routing.  I need to figure out how to do a self signed cert on HTTPS port 443. But I can do that later.  I used, [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/) to implement the EnvoyProxy needed for hostPort.
+I currently have [Envoy Gateway](https://gateway.envoyproxy.io/) working using HTTP port 80 and Host routing.  I need to figure out how to do a self signed cert on HTTPS port 443. But I can do that later.  I used, [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/) to implement the EnvoyProxy needed for hostPort.
 
 
 ```yaml @kube
@@ -1035,14 +1036,9 @@ spec:
 
 # AI/LLM Stack
 
-## Chat Interface: ??TODO??
+## Chat Interface: Lumiverse
 
-> TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
-
-> TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
-
-
-https://github.com/prolix-oc/Lumiverse
+> TODO: https://github.com/prolix-oc/Lumiverse
 
 
 ```yaml @kube
@@ -1174,12 +1170,6 @@ spec:
 ```
 
 
-
-## LLM Broker: AgentGateway
-
-TODO: [https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/)
-
-A more traditionally Enterprise application would be [LiteLLM](https://docs.litellm.ai/) or [Bifrost](https://docs.getbifrost.ai/), but both of those locked OIDC behind enterprise pricing, which I am not willing to entertain for my homelab setup.
 
 ## Local AI: LocalAI
 
@@ -2049,3 +2039,11 @@ Brave & Surfingkeys
 https://portabase.io/?ref=selfh.st
 
 https://docs.borgui.com/?ref=selfh.st
+
+
+> TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
+
+> TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
+
+> TODO: [https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/)
+> A more traditionally Enterprise application would be [LiteLLM](https://docs.litellm.ai/) or [Bifrost](https://docs.getbifrost.ai/), but both of those locked OIDC behind enterprise pricing, which I am not willing to entertain for my homelab setup.
