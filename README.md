@@ -110,16 +110,39 @@ filter-kube() {
       # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
       # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
       export TYPE NAMESPACE NAME
+
       if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
         info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
         yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
-      else
-        info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
-        export RANDHEX32=$(openssl rand -hex 32)
-        export RANDHEX32_2=$(openssl rand -hex 32)
-        export RANDHEX32_3=$(openssl rand -hex 32)
-        yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
+        continue
       fi
+
+      info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
+      export RANDHEX32=$(openssl rand -hex 32)
+      export RANDHEX32_2=$(openssl rand -hex 32)
+      export RANDHEX32_3=$(openssl rand -hex 32)
+
+      export OIDC_NAME=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcName // ""' $tmpfile)
+      export OIDC_CALLBACK=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcCallback // ""' $tmpfile)
+
+      if [[ -n "${OIDC_NAME}" ]] ; then
+        # This is an OIDC secret. Check if an OIDC client exists, and feed the values in the correct environment variables, or create it.
+        STATIC_API_KEY=$(kubectl get Secret -n pocketid pocketid-api-key -o=yaml | yq '.data.STATIC_API_KEY | @base64d')
+        OIDC_RECORD=$(curl -sS https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" | yq -o=json -I0 '.data[] | select(.name == env(OIDC_NAME))')
+
+        if [[ -z "${OIDC_RECORD}" ]] ; then
+          OIDC_RECORD="$(yq --null-input -o=json -I0 '{"name": env(OIDC_NAME), "callbackURLs": [env(OIDC_CALLBACK)], "pkceEnabled": true}' | curl -sS -X POST https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" -H "Content-Type: application/json" --data-binary @- | yq '.')"
+        fi
+
+        export OIDC_CLIENT_ID="$(printf '%s' "${OIDC_RECORD}" | yq '.id')"
+        export OIDC_CLIENT_SECRET="$(printf '%s' "${OIDC_RECORD}" | yq '.createdSecret.secret')"
+
+        if [[ -z "${OIDC_CLIENT_SECRET}" ]] ; then
+          info TODO ${TYPE}/${NAME} $NAMESPACE "Create new OIDC Secret: ${OIDC_RECORD}"
+        fi
+      fi
+
+      yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
     elif [ "$TYPE" = "PersistentVolume" ]; then
       PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
       PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
@@ -533,6 +556,15 @@ stringData:
   ENCRYPTION_KEY: ${RANDHEX32}
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: pocketid
+  name: pocketid-api-key
+type: Opaque
+stringData:
+  STATIC_API_KEY: ${RANDHEX32}
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: pocketid
@@ -654,6 +686,8 @@ spec:
                 name: pocketid-env-v2026-12-23a
             - secretRef:
                 name: pocketid-env-v2026-12-21
+            - secretRef:
+                name: pocketid-api-key
           livenessProbe:
             exec:
               command:
@@ -1042,7 +1076,9 @@ spec:
 
 ## Local AI: LocalAI
 
-> TODO
+[LocalAI](https://localai.io/) runs models locally on my machine, and also provides a chat interface, a gateway, and several other features I will document later.
+
+> TODO: Add a list of the features that I use from local AI.
 
 ```yaml @kube
 ---
@@ -1220,6 +1256,20 @@ spec:
       storage: 50Gi
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: localai
+  name: localai-oidc
+  annotations:
+    oidcName: LocalAI
+    oidcCallback: "https://localai.schwier.us/api/auth/oidc/callback"
+type: Opaque
+stringData:
+  LOCALAI_OIDC_ISSUER: https://id.schwier.us # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
+  LOCALAI_OIDC_CLIENT_ID: "${OIDC_CLIENT_ID}"
+  LOCALAI_OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET}"
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: localai
@@ -1229,12 +1279,7 @@ data:
   ROCBLAS_USE_HIPBLASLT: "1" # Prefer hipBLASLt over rocBLAS for GEMM (required for gfx1151)
   HSA_XNACK: "1" # Enable XNACK (memory-fault retry) for APU unified memory
   HSA_ENABLE_SDMA: "0" # Disable SDMA engine: causes hangs on APU/iGPU configs
-  LOCALAI_OIDC_ISSUER: https://id.schwier.us
-  # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
-  LOCALAI_OIDC_CLIENT_ID: "27074d97-be0f-4bd0-8caa-a7b9e9a101d0"
-  LOCALAI_OIDC_CLIENT_SECRET: "jwU4SvkZWTLjEAyMXif05i3DKIDBxcUi"
   LOCALAI_BASE_URL: https://localai.schwier.us
-  # LOCALAI_OIDC_CALLBACK: "{LOCALAI_BASE_URL}/api/auth/oidc/callback" # Annotation for setting up the OIDC, no effect on the LocalAI application.
   LOCALAI_ADMIN_EMAIL: peter@schwier.us
   LOCALAI_DISABLE_LOCAL_AUTH: "true"
   LOCALAI_REGISTRATION_MODE: approval
@@ -1276,6 +1321,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: localai-env-v2026-12-15-001
+            - secretRef:
+                name: localai-oidc
           volumeMounts:
             - name: localai-models
               mountPath: /models
@@ -1331,6 +1378,7 @@ spec:
           name: localai
           port: 80
 ```
+
 
 ## Chat Interface: Lumiverse
 
