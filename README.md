@@ -124,6 +124,7 @@ filter-kube() {
 
       export OIDC_NAME=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcName // ""' $tmpfile)
       export OIDC_CALLBACK=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcCallback // ""' $tmpfile)
+      export OIDC_LAUNCH_URL=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcLaunchUrl // ""' $tmpfile)
 
       if [[ -n "${OIDC_NAME}" ]] ; then
         # This is an OIDC secret. Check if an OIDC client exists, and feed the values in the correct environment variables, or create it.
@@ -131,7 +132,7 @@ filter-kube() {
         OIDC_RECORD=$(curl -sS https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" | yq -o=json -I0 '.data[] | select(.name == env(OIDC_NAME))')
 
         if [[ -z "${OIDC_RECORD}" ]] ; then
-          OIDC_RECORD="$(yq --null-input -o=json -I0 '{"name": env(OIDC_NAME), "callbackURLs": [env(OIDC_CALLBACK)], "pkceEnabled": true}' | curl -sS -X POST https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" -H "Content-Type: application/json" --data-binary @- | yq '.')"
+          OIDC_RECORD="$(yq --null-input -o=json -I0 '{"name": env(OIDC_NAME), "callbackURLs": [env(OIDC_CALLBACK)], "launchURL": env(OIDC_LAUNCH_URL)}' | curl -sS -X POST https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" -H "Content-Type: application/json" --data-binary @- | yq '.')"
         fi
 
         export OIDC_CLIENT_ID="$(printf '%s' "${OIDC_RECORD}" | yq '.id')"
@@ -1263,6 +1264,7 @@ metadata:
   annotations:
     oidcName: LocalAI
     oidcCallback: "https://localai.schwier.us/api/auth/oidc/callback"
+    oidcLaunchUrl: "https://localai.schwier.us"
 type: Opaque
 stringData:
   LOCALAI_OIDC_ISSUER: https://id.schwier.us # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
@@ -1393,13 +1395,21 @@ metadata:
   name: lumiverse
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: lumiverse
+  name: lumiverse-password
+type: Opaque
+stringData:
+  OWNER_USERNAME: admin
+  OWNER_PASSWORD: ${RANDHEX32}
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: lumiverse
   name: lumiverse-env-v2026-12-16-004
 data:
-  OWNER_USERNAME: admin
-  OWNER_PASSWORD: 7ae11fd0b56232ece6f6ebcc83727c1b20e2853455c6a8f5e7c5026f070f20e9
   PORT: "10080"
   TRUST_ANY_ORIGIN: "true"
   TRUSTED_ORIGINS: https://lumiverse.schwier.us
@@ -1472,6 +1482,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: lumiverse-env-v2026-12-16-004
+            - secretRef:
+                name: lumiverse-password
           volumeMounts:
             - name: lumiverse-data
               mountPath: /app/data
