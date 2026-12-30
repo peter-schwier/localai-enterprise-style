@@ -2125,3 +2125,7 @@ https://www.librechat.ai/?ref=selfh.st
 https://basicmemory.com/?ref=selfh.st
 
 https://overtchat.com/?ref=selfh.st
+
+https://doska.sh/
+
+https://wekan.fi/docs/Features/Login-Page/OAuth2/
