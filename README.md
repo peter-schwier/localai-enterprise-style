@@ -39,6 +39,19 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    delete)
+      kind delete cluster
+      shift
+      ;;
+    rm)
+      distrobox-host-exec sudo rm -rf ~/Documents/Kubernetes/*
+      shift
+      ;;
+  esac
+done
 ```
 
 ## Kubernetes: Kind
@@ -86,7 +99,7 @@ mdsh-lang-kube() {
   # Apply kubernetes YAML config objects to kubernetes and wait for them to settle.
   #
   # Input: YAML document stream
-  # Output: Console messages.
+  # Output: YAML document stream
   #
   # Use the embedded `await-kube` bash function to wait for the immediate and recursive
   # objects to settle before letting the script continue down the markdown file.
@@ -406,7 +419,7 @@ fi
 
 I use [Pangolin](https://app.pangolin.net/) for proxying public internet requests into my home network. That means that I can use addresses like https://*.schwier.us/ and they will be proxied to my home computer, then connect to https://127.0.0.1:443/ with a Hosts header so it routes correctly.  This costs me under $10/month for a single user team so I can setup wildcard routing into my homelab.
 
-## Kubernetes Routing: Caddy
+## Kubernetes Routing: Envoy Gateway
 
 I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). I later tried again and had trouble making it use a self-signed cert. So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
 
@@ -416,10 +429,14 @@ I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but 
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: caddy
+  name: envoy-gateway
+  labels:
+    name: envoy-gateway
+  annotations:
+    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
 ---
-apiVersion: v1
-kind: ConfigMap
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
 metadata:
   namespace: caddy
   name: caddy-etc-v2026-12-22
@@ -447,77 +464,72 @@ metadata:
   namespace: caddy
   name: caddy-data
 spec:
-  capacity:
-    storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-manual
-  local:
-    path: /data/caddy-data
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - kind-control-plane
----
-apiVersion: v1
-kind: PersistentVolumeClaim
+  interval: 4h5m0s
+  targetNamespace: envoy-gateway
+  releaseName: envoy-gateway
+  chart:
+    kind: OCIRepository
+    spec:
+        interval: 4h5m0s
+        url: oci://docker.io/envoyproxy/gateway-helm
+        layerSelector:
+            mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+            operation: copy
+        ref:
+            tag: "v1.10.1"
+```
+
+```yaml @kube
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
 metadata:
-  namespace: caddy
-  name: caddy-data
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    source: https://articles.maximemoreillon.com/articles/envoy-hostport/
 spec:
-  accessModes: ["ReadWriteOnce"]
-  storageClassName: local-manual
-  volumeName: caddy-data
-  resources:
-    requests:
-      storage: 50Gi
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP # Don't want a LoadBalance, and NodePort doesn't work with system level ports.
+      envoyDeployment:
+        strategy:
+          type: Recreate # The default RollingUpdate strategy starts the new pod before stopping the old one. On a single node, both pods can’t hold the same hostPort, so the new pod stays Pending and the rollout never completes. Recreate stops the old pod first. The price is a short interruption every time the proxy pod is restarted, such as when the EnvoyProxy is changed or Envoy Gateway is upgraded.
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: envoy
+                      ports:
+                        - name: http-hostport
+                          containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
+                          hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
+                          protocol: TCP
 ---
-apiVersion: v1
-kind: PersistentVolume
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
 metadata:
-  namespace: caddy
-  name: caddy-config
+  namespace: envoy-gateway
+  name: envoy-gateway
 spec:
-  capacity:
-    storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-manual
-  local:
-    path: /data/caddy-config
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - kind-control-plane
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: envoy-gateway # Must match EnvoyProxy created above
+    namespace: envoy-gateway
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
 metadata:
-  namespace: caddy
-  name: caddy-config
-spec:
-  accessModes: ["ReadWriteOnce"]
-  storageClassName: local-manual
-  volumeName: caddy-config
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  namespace: caddy
-  name: caddy
-  labels:
-    app: caddy
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    cert-manager.io/issuer: local-ca
 spec:
   replicas: 1
   strategy:
@@ -738,8 +750,6 @@ metadata:
 data:
   APP_URL: https://id.schwier.us
   MAXMIND_LICENSE_KEY: ""
-  PGID: "1000"
-  PUID: "1000"
   TRUST_PROXY: "false"
   PORT: "10080"
 ---
@@ -749,8 +759,8 @@ metadata:
   namespace: pocketid
   name: pocketid-data
   annotations:
-    uid: "1000"
-    gid: "1000"
+    uid: "65532"
+    gid: "65532"
 spec:
   capacity:
     storage: 50Gi
@@ -787,8 +797,8 @@ metadata:
   namespace: pocketid
   name: pocketid-cache
   annotations:
-    uid: "1000"
-    gid: "1000"
+    uid: "65532"
+    gid: "65532"
 spec:
   capacity:
     storage: 50Gi
@@ -839,7 +849,7 @@ spec:
     spec:
       containers:
         - name: pocketid
-          image: pocketid/pocket-id:v2.18.0 # https://github.com/pocket-id/pocket-id/issues/1918
+          image: pocketid/pocket-id:v3
           ports:
             - name: "http"
               containerPort: 10080
@@ -885,7 +895,24 @@ spec:
       targetPort: http
   selector:
     app: pocketid
-
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: pocketid
+  name: pocketid
+spec:
+  hostnames:
+    - id.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: pocketid
+          name: pocketid
+          port: 80
 ```
 
 ## Prometheus & Grafana
@@ -1219,137 +1246,15 @@ spec:
 
 # AI/LLM Stack
 
-## Chat Interface: ??TODO??
+## Cloud AI: Open Router
 
-> TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
-
-> TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
-
-
-https://github.com/prolix-oc/Lumiverse
-
-
-```yaml @kube
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: lumiverse
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  namespace: lumiverse
-  name: lumiverse-env-v2026-12-16-004
-data:
-  OWNER_USERNAME: admin
-  OWNER_PASSWORD: 7ae11fd0b56232ece6f6ebcc83727c1b20e2853455c6a8f5e7c5026f070f20e9
-  PORT: "10080"
-  TRUST_ANY_ORIGIN: "true"
-  TRUSTED_ORIGINS: https://lumiverse.schwier.us
-  DATA_DIR: /app/data
-  AUTH_BASE_URL: https://lumiverse.schwier.us
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  namespace: lumiverse
-  name: lumiverse-data
-  annotations:
-    uig: "1000"
-    gid: "1000"
-spec:
-  capacity:
-    storage: 50Gi
-  accessModes: ["ReadWriteOnce"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: local-manual
-  local:
-    path: /data/lumiverse-data
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: kubernetes.io/hostname
-              operator: In
-              values:
-                - kind-control-plane
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: lumiverse
-  name: lumiverse-data
-spec:
-  accessModes: ["ReadWriteOnce"]
-  storageClassName: local-manual
-  volumeName: lumiverse-data
-  resources:
-    requests:
-      storage: 50Gi
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  namespace: lumiverse
-  name: lumiverse
-  labels:
-    app: lumiverse
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: lumiverse
-  template:
-    metadata:
-      labels:
-        app: lumiverse
-    spec:
-      containers:
-        - name: lumiverse
-          image: ghcr.io/prolix-oc/lumiverse@sha256:fa19b097a0293fe11fd9b07cc756f18e03352c50d6bc256c1ff9c8c2018ee6ff # No tagged versions. So I had to use the hash for what was latest on 2026-12-16.
-          imagePullPolicy: Always
-          ports:
-            - name: http
-              containerPort: 10080
-              protocol: TCP
-          envFrom:
-            - configMapRef:
-                name: lumiverse-env-v2026-12-16-004
-          volumeMounts:
-            - name: lumiverse-data
-              mountPath: /app/data
-      volumes:
-        - name: lumiverse-data
-          persistentVolumeClaim:
-            claimName: lumiverse-data
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  namespace: lumiverse
-  name: lumiverse
-spec:
-  ports:
-    - name: "http"
-      port: 80
-      targetPort: http
-  selector:
-    app: lumiverse
-```
-
-
-
-## LLM Broker: AgentGateway
-
-TODO: [https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/)
-
-A more traditionally Enterprise application would be [LiteLLM](https://docs.litellm.ai/) or [Bifrost](https://docs.getbifrost.ai/), but both of those locked OIDC behind enterprise pricing, which I am not willing to entertain for my homelab setup.
+[openrouter](https://openrouter.ai/) gives you access to a large collection of [free AI models](https://openrouter.ai/models?variant=free) , and if you use the model named `openrouter/free` you actually get automatically routed to a free model instead of having to configure each one individually.
 
 ## Local AI: LocalAI
 
-> TODO
+[LocalAI](https://localai.io/) runs models locally on my machine, and also provides a chat interface, a gateway, and several other features I will document later.
+
+> TODO: Add a list of the features that I use from local AI.
 
 ```yaml @kube
 ---
@@ -1527,6 +1432,21 @@ spec:
       storage: 50Gi
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: localai
+  name: localai-oidc
+  annotations:
+    oidcName: LocalAI
+    oidcCallback: "https://localai.schwier.us/api/auth/oidc/callback"
+    oidcLaunchUrl: "https://localai.schwier.us"
+type: Opaque
+stringData:
+  LOCALAI_OIDC_ISSUER: https://id.schwier.us # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
+  LOCALAI_OIDC_CLIENT_ID: "${OIDC_CLIENT_ID}"
+  LOCALAI_OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET}"
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: localai
@@ -1536,12 +1456,7 @@ data:
   ROCBLAS_USE_HIPBLASLT: "1" # Prefer hipBLASLt over rocBLAS for GEMM (required for gfx1151)
   HSA_XNACK: "1" # Enable XNACK (memory-fault retry) for APU unified memory
   HSA_ENABLE_SDMA: "0" # Disable SDMA engine: causes hangs on APU/iGPU configs
-  LOCALAI_OIDC_ISSUER: https://id.schwier.us
-  # {LOCALAI_OIDC_ISSUER}/.well-known/openid-configuration must exist.
-  LOCALAI_OIDC_CLIENT_ID: "27074d97-be0f-4bd0-8caa-a7b9e9a101d0"
-  LOCALAI_OIDC_CLIENT_SECRET: "jwU4SvkZWTLjEAyMXif05i3DKIDBxcUi"
   LOCALAI_BASE_URL: https://localai.schwier.us
-  # LOCALAI_OIDC_CALLBACK: "{LOCALAI_BASE_URL}/api/auth/oidc/callback" # Annotation for setting up the OIDC, no effect on the LocalAI application.
   LOCALAI_ADMIN_EMAIL: peter@schwier.us
   LOCALAI_DISABLE_LOCAL_AUTH: "true"
   LOCALAI_REGISTRATION_MODE: approval
@@ -1583,6 +1498,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: localai-env-v2026-12-15-001
+            - secretRef:
+                name: localai-oidc
           volumeMounts:
             - name: localai-models
               mountPath: /models
@@ -1619,13 +1536,170 @@ spec:
       targetPort: http
   selector:
     app: localai
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: localai
+  name: localai
+spec:
+  hostnames:
+    - localai.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: localai
+          name: localai
+          port: 80
 ```
 
-## Local Image/Video AI: ComfyUI
+## Chat Interface: Lumiverse
 
-## Cloud AI: Open Router
+> TODO: https://github.com/prolix-oc/Lumiverse
 
-TODO: [https://openrouter.ai/](https://openrouter.ai/)
+Need to manually configure Lumiverse to use PocketID for OIDC.  No official API to script it. Same thing for setting up the connections.
+
+
+```yaml @kube
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lumiverse
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  namespace: lumiverse
+  name: lumiverse-password
+type: Opaque
+stringData:
+  OWNER_USERNAME: admin
+  OWNER_PASSWORD: ${RANDHEX32}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: lumiverse
+  name: lumiverse-env-v2026-12-16-004
+data:
+  PORT: "10080"
+  TRUST_ANY_ORIGIN: "true"
+  TRUSTED_ORIGINS: https://lumiverse.schwier.us
+  DATA_DIR: /app/data
+  AUTH_BASE_URL: https://lumiverse.schwier.us
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  namespace: lumiverse
+  name: lumiverse-data
+  annotations:
+    uig: "1000"
+    gid: "1000"
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-manual
+  local:
+    path: /data/lumiverse-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - kind-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: lumiverse
+  name: lumiverse-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-manual
+  volumeName: lumiverse-data
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+  labels:
+    app: lumiverse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lumiverse
+  template:
+    metadata:
+      labels:
+        app: lumiverse
+    spec:
+      containers:
+        - name: lumiverse
+          image: ghcr.io/prolix-oc/lumiverse@sha256:fa19b097a0293fe11fd9b07cc756f18e03352c50d6bc256c1ff9c8c2018ee6ff # No tagged versions. So I had to use the hash for what was latest on 2026-12-16.
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 10080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: lumiverse-env-v2026-12-16-004
+            - secretRef:
+                name: lumiverse-password
+          volumeMounts:
+            - name: lumiverse-data
+              mountPath: /app/data
+      volumes:
+        - name: lumiverse-data
+          persistentVolumeClaim:
+            claimName: lumiverse-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+spec:
+  ports:
+    - name: "http"
+      port: 80
+      targetPort: http
+  selector:
+    app: lumiverse
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: lumiverse
+  name: lumiverse
+spec:
+  hostnames:
+    - lumiverse.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: lumiverse
+          name: lumiverse
+          port: 80
+```
 
 ## TODO: Paperclip
 
@@ -1999,6 +2073,24 @@ spec:
       targetPort: http
   selector:
     app: karakeep
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: karakeep
+  name: karakeep
+spec:
+  hostnames:
+    - karakeep.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: karakeep
+          name: karakeep
+          port: 80
 ```
 
 ## Notes: TODO
