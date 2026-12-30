@@ -105,11 +105,11 @@ filter-kube() {
 
 
   yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
+    export TYPE NAMESPACE NAME
     if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
     if [ "$TYPE" = "Secret" ]; then 
       # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
       # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
-      export TYPE NAMESPACE NAME
 
       if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
         info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
@@ -145,9 +145,9 @@ filter-kube() {
 
       yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
     elif [ "$TYPE" = "PersistentVolume" ]; then
-      PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-      PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-      PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_PATH=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .spec.local.path // ""' $tmpfile) || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_UID=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.uid // "1000"' $tmpfile) || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_GID=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.gid // "1000"' $tmpfile) || fail 105 ${TYPE}/${NAME} $NAMESPACE
       info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
       if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
       docker exec kind-control-plane mkdir -p $PV_PATH && \
@@ -1381,10 +1381,11 @@ spec:
           port: 80
 ```
 
-
 ## Chat Interface: Lumiverse
 
 > TODO: https://github.com/prolix-oc/Lumiverse
+
+Need to manually configure Lumiverse to use PocketID for OIDC.  No official API to script it. Same thing for setting up the connections.
 
 
 ```yaml @kube
@@ -1534,12 +1535,11 @@ spec:
 
 Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
 
-> TODO: https://www.dokuwiki.org/plugin:oauthgeneric and https://www.dokuwiki.org/plugin:mcp?s[]=mcp
-
-> TODO: https://about.gitea.com/ and https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
 
 ## Source Control: [Gitea](https://about.gitea.com/)
 
+
+> TODO: https://about.gitea.com/ and https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
 
 ```yaml -@kube
 ---
@@ -2101,5 +2101,25 @@ https://docs.borgui.com/?ref=selfh.st
 
 > TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
 
-> TODO: [https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/oidc/)
-> A more traditionally Enterprise application would be [LiteLLM](https://docs.litellm.ai/) or [Bifrost](https://docs.getbifrost.ai/), but both of those locked OIDC behind enterprise pricing, which I am not willing to entertain for my homelab setup.
+
+> TODO: https://www.dokuwiki.org/plugin:oauthgeneric and https://www.dokuwiki.org/plugin:mcp?s[]=mcp
+
+https://github.com/bigsombar/character-card-studio
+
+https://rentry.org/Sukino-Findings
+
+https://openrouter.ai/apps?url=https%3A%2F%2Finfiniteworlds.app%2F
+
+
+
+https://openclaw.ai/?ref=selfh.st
+
+https://hermesagent.com/?ref=selfh.st
+
+https://manifest.build/?ref=selfh.st
+
+https://www.librechat.ai/?ref=selfh.st
+
+https://basicmemory.com/?ref=selfh.st
+
+https://overtchat.com/?ref=selfh.st
