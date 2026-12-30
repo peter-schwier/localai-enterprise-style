@@ -24,21 +24,8 @@ However, Bazzite is an atomic operating system. And the *correct* way to work wi
 which kind >/dev/null 2>&1 \
 || exec distrobox ephemeral \
   --image ghcr.io/ublue-os/fedora-toolbox:latest \
-  --additional-packages 'docker jq kind kubectl yq' \
+  --additional-packages 'docker kind kubectl yq' \
 || exit 100
-
-while [[ $# -gt 0 ]]; do
-  case $1 in
-    delete)
-      kind delete cluster
-      shift
-      ;;
-    rm)
-      distrobox-host-exec sudo rm -rf ~/Documents/Kubernetes/*
-      shift
-      ;;
-  esac
-done
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -89,7 +76,150 @@ nodes:
 
 The following defines how the `yaml @kube` blocks will be applied to the Kind instance.
 
-```bash @mdsh
+```shell
+
+info() {
+  printf '%5s: %7s: %s in %s. %s\n' INFO "$@" >/dev/tty
+}
+
+fail() {
+  printf '%5s: %7s: %s in %s. %s\n' ERROR "$@" >/dev/tty
+  exit $1
+}
+
+filter-kube() {
+  # Filter kubernetes YAML config objects to avoid overwriting existing objects that must not change, and apply randomization on creation.
+  #
+  # Input: YAML document stream
+  # Output: YAML document stream
+  #
+  # Iterate over each YAML document in the stream, if a document that should be filtered, then either update with random values, or filter out of the document stream.
+
+  local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+  if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+    # No pre-processing possible for a URL. Just pass it onward.
+    cat "$tmpfile" && rm "$tmpfile"
+    return 0
+  fi
+
+
+  yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
+    export TYPE NAMESPACE NAME
+    if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+    if [ "$TYPE" = "Secret" ]; then 
+      # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
+      # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
+
+      if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
+        info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
+        yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
+        continue
+      fi
+
+      info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
+      export RANDHEX32=$(openssl rand -hex 32)
+      export RANDHEX32_2=$(openssl rand -hex 32)
+      export RANDHEX32_3=$(openssl rand -hex 32)
+
+      export OIDC_NAME=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcName // ""' $tmpfile)
+      export OIDC_CALLBACK=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcCallback // ""' $tmpfile)
+      export OIDC_LAUNCH_URL=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.oidcLaunchUrl // ""' $tmpfile)
+
+      if [[ -n "${OIDC_NAME}" ]] ; then
+        # This is an OIDC secret. Check if an OIDC client exists, and feed the values in the correct environment variables, or create it.
+        STATIC_API_KEY=$(kubectl get Secret -n pocketid pocketid-api-key -o=yaml | yq '.data.STATIC_API_KEY | @base64d')
+        OIDC_RECORD=$(curl -sS https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" | yq -o=json -I0 '.data[] | select(.name == env(OIDC_NAME))')
+
+        if [[ -z "${OIDC_RECORD}" ]] ; then
+          OIDC_RECORD="$(yq --null-input -o=json -I0 '{"name": env(OIDC_NAME), "callbackURLs": [env(OIDC_CALLBACK)], "launchURL": env(OIDC_LAUNCH_URL)}' | curl -sS -X POST https://id.schwier.us/api/admin/clients -H "X-API-Key: ${STATIC_API_KEY}" -H "Content-Type: application/json" --data-binary @- | yq '.')"
+        fi
+
+        export OIDC_CLIENT_ID="$(printf '%s' "${OIDC_RECORD}" | yq '.id')"
+        export OIDC_CLIENT_SECRET="$(printf '%s' "${OIDC_RECORD}" | yq '.createdSecret.secret')"
+
+        if [[ -z "${OIDC_CLIENT_SECRET}" ]] ; then
+          info TODO ${TYPE}/${NAME} $NAMESPACE "Create new OIDC Secret: ${OIDC_RECORD}"
+        fi
+      fi
+
+      yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
+
+    elif [ "$TYPE" = "PersistentVolume" ]; then
+      PV_PATH=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .spec.local.path // ""' $tmpfile) || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_UID=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.uid // "1000"' $tmpfile) || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      PV_GID=$(yq 'select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .metadata.annotations.gid // "1000"' $tmpfile) || fail 105 ${TYPE}/${NAME} $NAMESPACE
+      info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
+      if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
+      docker exec kind-control-plane mkdir -p $PV_PATH && \
+      docker exec kind-control-plane chown --recursive ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
+
+    fi
+  done
+
+  cat "$tmpfile" && rm "$tmpfile" && return 0 || return $?
+}
+
+apply-kube() {
+  local tmpfile=$(mktemp) && cat > "$tmpfile"
+
+  if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
+    # The contents of "$tmpfile" need to be on the command line, not the filename.
+    tmpfile=$(cat "$tmpfile")
+  fi
+
+  >/dev/null 2>/dev/tty kubectl apply -f "$tmpfile" || exit 108
+  # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
+  kubectl get -f "$tmpfile" -o=json || exit 109
+}
+
+await-resource() {
+  # Wait for a Kubernetes object.
+  #
+  # Args: TYPE NAMESPACE NAME CONDITION
+  # Input: None
+  # Output: None
+  # Console: Logs
+  local TYPE=$1
+  local NAMESPACE=$2
+  local NAME=$3
+  local CONDITION=$4
+
+  if ! >/dev/null 2>&1 kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
+    info WAITING ${TYPE}/${NAME} $NAMESPACE
+    >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
+  fi
+  info READY ${TYPE}/${NAME} $NAMESPACE
+}
+
+await-kube() {
+  # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
+  # 
+  # Input: JSON output from `kubectl -o=json ...`.
+  # Output: Console messages.
+  # 
+  # This function will iterate over the objects in the JSON output, and wait for the settled
+  # state for each of the objects. If the object is one that deploys other objects, like 
+  # HelmRelease, then also introspect for those related objects and wait for those as well.
+  # 
+  # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
+
+  yq '.items[] | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' | while read -r TYPE NAMESPACE NAME ; do
+    if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
+    if [ "$TYPE" = "HelmRelease" ]; then 
+      await-resource $TYPE $NAMESPACE $NAME Ready && \
+      { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } \
+      | await-kube
+    elif [ "$TYPE" = "Deployment" ]; then 
+      await-resource $TYPE $NAMESPACE $NAME available
+    elif [ "$TYPE" = "Certificate" ]; then 
+      await-resource $TYPE $NAMESPACE $NAME Ready
+    fi
+  done
+}
+```
+
+```shell @mdsh
 
 mdsh-lang--kube() {
   >/dev/null 2>&1 kubectl delete -f -
@@ -99,124 +229,8 @@ mdsh-lang-kube() {
   # Apply kubernetes YAML config objects to kubernetes and wait for them to settle.
   #
   # Input: YAML document stream
-  # Output: YAML document stream
+  # Output: Console messages.
   #
-  # Use the embedded `await-kube` bash function to wait for the immediate and recursive
-  # objects to settle before letting the script continue down the markdown file.
-
-  info() {
-    printf '%5s: %7s: %s in %s. %s\n' INFO "$@" >/dev/tty
-  }
-
-  fail() {
-    printf '%5s: %7s: %s in %s. %s\n' ERROR "$@" >/dev/tty
-    exit $1
-  }
-
-  filter-kube() {
-    # Filter kubernetes YAML config objects to avoid overwriting existing objects that must not change, and apply randomization on creation.
-    #
-    # Input: YAML document stream
-    # Output: YAML document stream
-    #
-    # Iterate over each YAML document in the stream, if a document that should be filtered, then either update with random values, or filter out of the document stream.
-
-    local tmpfile=$(mktemp) && cat > "$tmpfile"
-
-    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
-      # No pre-processing possible for a URL. Just pass it onward.
-      cat "$tmpfile" && rm "$tmpfile"
-      return 0
-    fi
-
-
-    # Handle Secrets in a special way. If the secret already exists, then strip it out of the YAML about to be applied to the Kubernetes instance because we don't want to override the existing secret.
-    # If the secret doesn't exist yet, then use envsubst to allow environment variable substitutions for some pregenerated environment variables, RANDHEX32, RANDHEX32_2, and RANDHEX32_3.
-    yq '{"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' $tmpfile | while read -r TYPE NAMESPACE NAME ; do
-      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
-      if [ "$TYPE" = "Secret" ]; then 
-        export TYPE NAMESPACE NAME
-        if kubectl get $TYPE -n $NAMESPACE $NAME >/dev/null 2>&1 ; then
-          info EXISTS ${TYPE}/${NAME} $NAMESPACE 'Strip from input to avoid re-creating.'
-          yq --inplace 'select((.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | not)' $tmpfile
-        else
-          info MISSING ${TYPE}/${NAME} $NAMESPACE 'Substitute in random hex values for ${RANDHEX32}, ${RANDHEX32_2}, and ${RANDHEX32_3}.'
-          export RANDHEX32=$(openssl rand -hex 32)
-          export RANDHEX32_2=$(openssl rand -hex 32)
-          export RANDHEX32_3=$(openssl rand -hex 32)
-          yq --inplace '(select(.kind == env(TYPE) and .metadata.namespace == env(NAMESPACE) and .metadata.name == env(NAME)) | .. | select(tag == "!!str")) |= envsubst(ne, ff)' $tmpfile
-        fi
-      fi
-    done
-
-    cat "$tmpfile" && rm "$tmpfile" && return 0 || return $?
-  }
-
-  apply-kube() {
-    local tmpfile=$(mktemp) && cat > "$tmpfile"
-
-    if [[ "$(cat "$tmpfile")" =~ ^https?://[^[:space:]]+ ]] ; then
-      # The contents of "$tmpfile" need to be on the command line, not the filename.
-      tmpfile=$(cat "$tmpfile")
-    fi
-
-    >/dev/null 2>/dev/tty kubectl apply -f "$tmpfile" || exit 108
-    # This is two steps, apply and get, so that rerunning the script still waits on resources because applying resources that already exists returns no results.
-    kubectl get -f "$tmpfile" -o=json || exit 109
-  }
-
-  await-resource() {
-    # Wait for a Kubernetes object.
-    #
-    # Args: TYPE NAMESPACE NAME CONDITION
-    # Input: None
-    # Output: None
-    # Console: Logs
-    local TYPE=$1
-    local NAMESPACE=$2
-    local NAME=$3
-    local CONDITION=$4
-
-    if ! >/dev/null 2>&1 kubectl wait --for=condition=${CONDITION} --timeout=0s -n $NAMESPACE ${TYPE}/${NAME} ; then
-      info WAITING ${TYPE}/${NAME} $NAMESPACE
-      >/dev/null kubectl wait --for=condition=${CONDITION} --timeout=5m -n $NAMESPACE ${TYPE}/${NAME} || fail 102 ${TYPE}/${NAME} $NAMESPACE
-    fi
-    info READY ${TYPE}/${NAME} $NAMESPACE
-  }
-  
-  await-kube() {
-    # Wait for Kubernetes objects to reach a settled state where I can deploy the next components.
-    # 
-    # Input: JSON output from `kubectl -o=json ...`.
-    # Output: Console messages.
-    # 
-    # This function will iterate over the objects in the JSON output, and wait for the settled
-    # state for each of the objects. If the object is one that deploys other objects, like 
-    # HelmRelease, then also introspect for those related objects and wait for those as well.
-    # 
-    # Define this function inside the scope of `mdsh-lang-kube` so that `mdsh` will correctly include it in the output.
-
-    yq '.items[] | {"TYPE": .kind, "NAMESPACE": .metadata.namespace // "default", "NAME": .metadata.name} | "\(.TYPE) \(.NAMESPACE) \(.NAME)"' | while read -r TYPE NAMESPACE NAME ; do
-      if [ -z "$NAME" ]; then continue; fi # Ignore the empty lines.
-      if [ "$TYPE" = "HelmRelease" ]; then 
-        await-resource $TYPE $NAMESPACE $NAME Ready && \
-        { kubectl get deployment --all-namespaces -l helm.toolkit.fluxcd.io/namespace=$NAMESPACE -l helm.toolkit.fluxcd.io/name=$NAME -o=json  || fail 103 ${TYPE}/${NAME} $NAMESPACE ; } \
-        | await-kube
-      elif [ "$TYPE" = "Deployment" ]; then 
-        await-resource $TYPE $NAMESPACE $NAME available
-      elif [ "$TYPE" = "Certificate" ]; then 
-        await-resource $TYPE $NAMESPACE $NAME Ready
-      elif [ "$TYPE" = "PersistentVolume" ]; then
-        PV_PATH=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.spec.local.path // ""') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_UID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.uid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        PV_GID=$(kubectl get $TYPE -n $NAMESPACE $NAME -o=json | yq '.metadata.annotations.gid // "1000"') || fail 105 ${TYPE}/${NAME} $NAMESPACE
-        info ENSURE ${TYPE}/${NAME} $NAMESPACE "Ensure ${PV_PATH} exists as ${PV_UID}:${PV_GID}."
-        if [ -z "$PV_PATH" ]; then continue; fi # Ignore the empty lines.
-        docker exec kind-control-plane mkdir -p $PV_PATH && \
-        docker exec kind-control-plane chown ${PV_UID}:${PV_GID} $PV_PATH || fail 106 ${TYPE}/${NAME} $NAMESPACE
-      fi
-    done
-  }
 
   filter-kube | apply-kube | await-kube || exit $?
 }
@@ -421,7 +435,7 @@ I use [Pangolin](https://app.pangolin.net/) for proxying public internet request
 
 ## Kubernetes Routing: Envoy Gateway
 
-I originally planned to use [Envoy Gateway](https://gateway.envoyproxy.io/) but ran into issues with making it use the kind host for network traffic as per [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/). I later tried again and had trouble making it use a self-signed cert. So I will be setting my system up using Caddy and then swap in Envoy Gateway later.
+I currently have [Envoy Gateway](https://gateway.envoyproxy.io/) working using HTTP port 80 and Host routing.  I need to figure out how to do a self signed cert on HTTPS port 443. But I can do that later.  I used, [https://articles.maximemoreillon.com/articles/envoy-hostport/](https://articles.maximemoreillon.com/articles/envoy-hostport/) to implement the EnvoyProxy needed for hostPort.
 
 
 ```yaml @kube
@@ -438,31 +452,10 @@ metadata:
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
-  namespace: caddy
-  name: caddy-etc-v2026-12-22
-data:
-  Caddyfile: |
-    {
-      http_port  10080 # Internal port used by the pod for kubernetes pod networking
-      https_port 10443 # Internal port used by the pod for kubernetes pod networking
-      admin off
-      persist_config off # Don't try to write the Caddyfile because the volume mount is read-only
-      email peter@schwier.us
-      local_certs # Don't bother using public ACME CA yet. Comment this out when ready to put on the public internet.
-      skip_install_trust # Running in a k8s pod, can't install certs on the host system.
-    }
-    localhost {
-      respond "Hello from Caddy on Kubernetes!"
-    }
-    id.schwier.us {
-      reverse_proxy http://pocketid.pocketid.svc.cluster.local:80
-    }
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  namespace: caddy
-  name: caddy-data
+  name: envoy-gateway
+  namespace: envoy-gateway
+  annotations:
+    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
 spec:
   interval: 4h5m0s
   targetNamespace: envoy-gateway
@@ -508,171 +501,6 @@ spec:
                         - name: http-hostport
                           containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
                           hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
-                          protocol: TCP
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: GatewayClass
-metadata:
-  namespace: envoy-gateway
-  name: envoy-gateway
-spec:
-  controllerName: gateway.envoyproxy.io/gatewayclass-controller
-  parametersRef:
-    group: gateway.envoyproxy.io
-    kind: EnvoyProxy
-    name: envoy-gateway # Must match EnvoyProxy created above
-    namespace: envoy-gateway
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
-metadata:
-  name: envoy-gateway
-  namespace: envoy-gateway
-  annotations:
-    cert-manager.io/issuer: local-ca
-spec:
-  replicas: 1
-  strategy:
-    type: Recreate # Need to kill old Pods before starting new Pods because I am using hostPort.
-  selector:
-    matchLabels:
-      app: caddy
-  template:
-    metadata:
-      labels:
-        app: caddy
-    spec:
-      containers:
-        - name: caddy
-          image: caddy:2
-          ports:
-            - name: http
-              containerPort: 10080
-              hostPort: 80 # binds to the kind node hostPort 80
-              protocol: TCP
-            - name: https
-              containerPort: 10443
-              hostPort: 443 # binds to the kind node hostPort 443
-              protocol: TCP
-          volumeMounts:
-            - name: caddy-etc
-              mountPath: /etc/caddy
-              readOnly: true
-            - name: caddy-data
-              mountPath: /data
-            - name: caddy-config
-              mountPath: /config
-      volumes:
-        - name: caddy-etc
-          configMap:
-            name: caddy-etc-v2026-12-22
-        - name: caddy-data
-          persistentVolumeClaim:
-            claimName: caddy-data
-        - name: caddy-config
-          persistentVolumeClaim:
-            claimName: caddy-config
-```
-
-```yaml @-kube
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: envoy-gateway
-  labels:
-    name: envoy-gateway
-  annotations:
-    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
----
-apiVersion: helm.toolkit.fluxcd.io/v2
-kind: HelmRelease
-metadata:
-  name: envoy-gateway
-  namespace: envoy-gateway
-  annotations:
-    source: https://gateway.envoyproxy.io/docs/tasks/quickstart/
-spec:
-  interval: 4h5m0s
-  targetNamespace: envoy-gateway
-  releaseName: envoy-gateway
-  chart:
-    kind: OCIRepository
-    spec:
-        interval: 4h5m0s
-        url: oci://docker.io/envoyproxy/gateway-helm
-        layerSelector:
-            mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
-            operation: copy
-        ref:
-            tag: "v1.10.1"
----
-apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata:
-  name: selfsigned
-  namespace: envoy-gateway
-spec:
-  selfSigned: {}
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: local-ca
-  namespace: envoy-gateway
-spec:
-  isCA: true
-  commonName: local-ca
-  secretName: local-ca
-  duration: 8760h
-  issuerRef:
-    name: selfsigned
-    kind: Issuer
-    group: cert-manager.io
----
-apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata:
-  name: local-ca
-  namespace: envoy-gateway
-spec:
-  ca:
-    secretName: local-ca
-```
-
-```yaml @-kube
-apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: EnvoyProxy
-metadata:
-  name: envoy-gateway
-  namespace: envoy-gateway
-  annotations:
-    source: https://articles.maximemoreillon.com/articles/envoy-hostport/
-spec:
-  provider:
-    type: Kubernetes
-    kubernetes:
-      envoyService:
-        type: ClusterIP # Don't want a LoadBalance, and NodePort doesn't work with system level ports.
-      envoyDeployment:
-        strategy:
-          type: Recreate # The default RollingUpdate strategy starts the new pod before stopping the old one. On a single node, both pods can’t hold the same hostPort, so the new pod stays Pending and the rollout never completes. Recreate stops the old pod first. The price is a short interruption every time the proxy pod is restarted, such as when the EnvoyProxy is changed or Envoy Gateway is upgraded.
-        patch:
-          type: StrategicMerge
-          value:
-            spec:
-              template:
-                spec:
-                  containers:
-                    - name: envoy
-                      ports:
-                        - name: http-hostport
-                          containerPort: 10080 # Envoy Gateway doesn’t run Envoy as root, so it can’t listen on ports below 1024. For these, it adds 10000 to the port of the Gateway listener: a listener on port 80 makes Envoy listen on 10080 inside the container, and 443 becomes 10443.
-                          hostPort: 80 # The hostPort is therefore what you want to expose (80 and 443), while the containerPort is the port Envoy really listens on (10080 and 10443). Setting containerPort: 80 would map the node’s port 80 to a port that nothing listens on.
-                          protocol: TCP
-                        - name: https-hostport
-                          containerPort: 10443
-                          hostPort: 443
                           protocol: TCP
 ---
 apiVersion: gateway.networking.k8s.io/v1
@@ -704,18 +532,6 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
-    - name: https
-      protocol: HTTPS
-      hostname: id.schwier.us # https://www.golinuxcloud.com/envoy-gateway-self-signed-certificate/
-      port: 443
-      allowedRoutes:
-        namespaces:
-          from: Same
-      tls:
-        mode: Terminate
-        certificateRefs:
-        - kind: Secret
-          name: edge-tls
 ```
 
 ## Kubernetes Networking: Block by Default
@@ -724,7 +540,7 @@ spec:
 
 ## OIDC: Pocket ID
 
-[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen.
+[Pocket ID](https://pocket-id.org/) is the smallest and simplest SSO I have ever seen. However, there is a broken interaction between PocketID with a version higher than v2.18.0 and Proton Pass (as of 2026-12-23) in that PocketID will offer a cryptographic method that Proton Pass *accepts* but doesn't *generate*. The workaround is to deploy version v2.18.0 and set the PersistantVolume with `{"metadata":{"annotations":{"uid":"1000","gid":"1000"}}}`, boot the application, create a PassKey, then deploy version v3 and set the PersistantVolume with `{"metadata":{"annotations":{"uid":"65532","gid":"65532"}}}`.
 
 ```yaml @kube
 ---
@@ -743,10 +559,19 @@ stringData:
   ENCRYPTION_KEY: ${RANDHEX32}
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  namespace: pocketid
+  name: pocketid-api-key
+type: Opaque
+stringData:
+  STATIC_API_KEY: ${RANDHEX32}
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   namespace: pocketid
-  name: pocketid-env-v2026-12-21
+  name: pocketid-env-v2026-12-23a
 data:
   APP_URL: https://id.schwier.us
   MAXMIND_LICENSE_KEY: ""
@@ -861,9 +686,11 @@ spec:
               name: pocketid-cache
           envFrom:
             - configMapRef:
-                name: pocketid-env-v2026-12-21
+                name: pocketid-env-v2026-12-23a
             - secretRef:
                 name: pocketid-env-v2026-12-21
+            - secretRef:
+                name: pocketid-api-key
           livenessProbe:
             exec:
               command:
@@ -1710,12 +1537,11 @@ spec:
 
 Note: Nextcloud was too large and integrated for me to try and setup inside Kubernetes.
 
-> TODO: https://www.dokuwiki.org/plugin:oauthgeneric and https://www.dokuwiki.org/plugin:mcp?s[]=mcp
-
-> TODO: https://about.gitea.com/ and https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
 
 ## Source Control: [Gitea](https://about.gitea.com/)
 
+
+> TODO: https://about.gitea.com/ and https://docs.gitea.com/administration/authentication/#oauth2-and-openid-connect
 
 ```yaml -@kube
 ---
@@ -1828,6 +1654,24 @@ spec:
       targetPort: ssh
   selector:
     app: gitea
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: gitea
+  name: gitea
+spec:
+  hostnames:
+    - gitea.schwier.us
+  parentRefs:
+    - name: envoy-gateway
+      namespace: envoy-gateway
+  rules:
+    - backendRefs:
+        - kind: Service
+          namespace: gitea
+          name: gitea
+          port: 80
 ---
 ```
 
@@ -2253,3 +2097,31 @@ Brave & Surfingkeys
 https://portabase.io/?ref=selfh.st
 
 https://docs.borgui.com/?ref=selfh.st
+
+
+> TODO: [https://docs.openwebui.com/features/authentication-access/auth/sso/](https://docs.openwebui.com/features/authentication-access/auth/sso/)
+
+> TODO: [https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC](https://www.librechat.ai/docs/configuration/authentication/OAuth2-OIDC)
+
+
+> TODO: https://www.dokuwiki.org/plugin:oauthgeneric and https://www.dokuwiki.org/plugin:mcp?s[]=mcp
+
+https://github.com/bigsombar/character-card-studio
+
+https://rentry.org/Sukino-Findings
+
+https://openrouter.ai/apps?url=https%3A%2F%2Finfiniteworlds.app%2F
+
+
+
+https://openclaw.ai/?ref=selfh.st
+
+https://hermesagent.com/?ref=selfh.st
+
+https://manifest.build/?ref=selfh.st
+
+https://www.librechat.ai/?ref=selfh.st
+
+https://basicmemory.com/?ref=selfh.st
+
+https://overtchat.com/?ref=selfh.st
